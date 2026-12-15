@@ -1,117 +1,159 @@
-import asyncio
+import os
 import json
-import random
+import time
+import threading
+from http.server import HTTPServer, BaseHTTPRequestHandler
 from datetime import datetime, timedelta
+import telebot
 import gspread
 from google.oauth2.service_account import Credentials
 from google import genai
-from telegram import Update
-from telegram.ext import Application, MessageHandler, filters, ContextTypes
+from google.genai import types
 
-# --- CONFIGURACIÓN (REEMPLAZAR CON TUS CLAVES) ---
-TELEGRAM_TOKEN = "TU_TOKEN_DE_BOTFATHER"
-TU_CHAT_ID = 123456789  # Tu ID numérico de Telegram (te lo da @userinfobot)
-GEMINI_API_KEY = "TU_API_KEY_DE_GEMINI"
-ARCHIVO_CREDENCIALES_GOOGLE = "credenciales_google.json"
+# --- 1. CONFIGURACIÓN DESDE VARIABLES DE ENTORNO ---
+TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
+TU_CHAT_ID = int(os.environ["TU_CHAT_ID"])
+GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
+GCP_CREDS_JSON = json.loads(os.environ["GCP_CREDS_JSON"])
 
-# --- INICIALIZACIÓN ---
+NOMBRE_PLANILLA = "Agenda_Cotizaciones"
+NOMBRE_HOJA = "Cotizaciones"
+
+bot = telebot.TeleBot(TELEGRAM_TOKEN)
 client_ai = genai.Client(api_key=GEMINI_API_KEY)
-SCOPES = ["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive"]
-creds = Credentials.from_service_account_file(ARCHIVO_CREDENCIALES_GOOGLE, scopes=SCOPES)
-gc = gspread.authorize(creds)
-ws = gc.open("Agenda_Cotizaciones").worksheet("Cotizaciones")
 
-def extraer_datos_con_gemini(texto_reenviado: str) -> dict:
+def conectar_hoja():
+    scopes = [
+        "https://www.googleapis.com/auth/spreadsheets",
+        "https://www.googleapis.com/auth/drive"
+    ]
+    creds = Credentials.from_service_account_info(GCP_CREDS_JSON, scopes=scopes)
+    gc = gspread.authorize(creds)
+    sh = gc.open(NOMBRE_PLANILLA)
+    return sh.worksheet(NOMBRE_HOJA)
+
+def analizar_mensaje_cotizacion(texto_mensaje):
+    ahora_str = datetime.now().strftime("%Y-%m-%d %H:%M")
     prompt = f"""
-    Analizá este mensaje reenviado de WhatsApp sobre un pedido de cotización de transporte/logística.
-    Devolvé SOLO un JSON válido con estas claves exactas:
-    - "cliente": nombre del cliente o empresa (si no figura, poner "Cliente WhatsApp")
-    - "telefono": número de teléfono si aparece en el texto, sino ""
-    - "detalle": resumen corto de qué quiere cotizar (origen, destino, carga)
-    - "derivado_a": a quién se le pidió cotizar si se menciona (ej. "Depósito"), sino "Por pedir"
-    - "estado": "Esperando" si dice que ya se pidió, sino "Por pedir"
-    - "minutos_espera": entero con minutos para alertar (por defecto 90)
+    Sos un asistente comercial de transporte de cargas generales en Argentina.
+    Extraé los datos de este pedido de cotización reenviado desde WhatsApp.
+    Fecha y hora actual: {ahora_str}.
 
-    Mensaje:
-    {texto_reenviado}
+    Devolvé ÚNICAMENTE un JSON válido con estas claves exactas:
+    - "cliente": nombre del cliente o empresa (si no figura, poner "Cliente WhatsApp")
+    - "telefono": número de teléfono/celular limpio solo dígitos (si no figura, poner "")
+    - "ruta_carga": resumen corto de origen, destino y tipo de carga/bultos/peso
+    - "monto": tarifa si se menciona, sino ""
+    - "recordatorio": fecha y hora sugerida de seguimiento en formato "YYYY-MM-DD HH:MM" (por defecto 2 horas después de la hora actual si es horario laboral, o mañana a las 09:00)
+    - "notas": detalles adicionales relevantes (medidas, urgencia, condiciones)
+
+    Mensaje recibido:
+    {texto_mensaje}
     """
-    resp = client_ai.models.generate_content(
+    respuesta = client_ai.models.generate_content(
         model="gemini-2.5-flash",
         contents=prompt,
-        config={"response_mime_type": "application/json"}
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            temperature=0.1
+        )
     )
-    return json.loads(resp.text)
+    return json.loads(respuesta.text)
 
-async def recibir_mensaje(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.id != TU_CHAT_ID:
-        return  # Seguridad: solo responde a tu usuario
-
-    texto = update.message.text or update.message.caption or ""
-    if not texto.strip():
-        await update.message.reply_text("⚠️ Mandame el texto del pedido para agendarlo.")
+@bot.message_handler(func=lambda message: True)
+def recibir_pedido(message):
+    if message.chat.id != TU_CHAT_ID:
         return
 
+    texto = message.text or message.caption or ""
+    if not texto.strip():
+        bot.reply_to(message, "⚠️ Reenviame un mensaje con texto para poder extraer la cotización.")
+        return
+
+    msg_espera = bot.reply_to(message, "⏳ Analizando pedido y guardando en la agenda...")
+
     try:
-        datos = extraer_datos_con_gemini(texto)
+        datos = analizar_mensaje_cotizacion(texto)
+        ws = conectar_hoja()
         ahora = datetime.now()
-        alerta = ahora + timedelta(minutes=int(datos.get("minutos_espera", 90)))
-        nuevo_id = f"COT-{random.randint(1000, 9999)}"
-        estado = datos.get("estado", "Por pedir")
-        color = "amarillo" if estado == "Esperando" else "celeste"
+        nuevo_id = ahora.strftime("%Y%m%d%H%M%S")
+        fecha_ingreso = ahora.strftime("%Y-%m-%d %H:%M")
 
-        ws.append_row([
+        fila = [
             nuevo_id,
-            ahora.strftime("%Y-%m-%d %H:%M"),
+            fecha_ingreso,
             datos.get("cliente", "Cliente WhatsApp"),
-            "".join(filter(str.isdigit, str(datos.get("telefono", "")))),
-            datos.get("detalle", texto[:120]),
-            datos.get("derivado_a", "Por pedir"),
-            estado,
-            alerta.strftime("%Y-%m-%d %H:%M"),
-            color,
-            "NO",
-            ""
-        ])
-        await update.message.reply_text(
-            f"✅ Agendado ({nuevo_id})\n"
-            f"👤 Cliente: {datos.get('cliente')}\n"
-            f"📦 Detalle: {datos.get('detalle')}\n"
-            f"⏰ Te aviso a las {alerta.strftime('%H:%M')} hs."
+            str(datos.get("telefono", "")),
+            datos.get("ruta_carga", texto[:60]),
+            "Por Cotizar",
+            datos.get("recordatorio", (ahora + timedelta(hours=2)).strftime("%Y-%m-%d %H:%M")),
+            str(datos.get("monto", "")),
+            datos.get("notas", "")
+        ]
+        ws.append_row(fila)
+
+        confirmacion = (
+            f"✅ *Cotización agendada*\n"
+            f"👤 *Cliente:* {fila[2]}\n"
+            f"📱 *Tel:* {fila[3] or 'No detectado'}\n"
+            f"🚚 *Ruta/Carga:* {fila[4]}\n"
+            f"⏰ *Recordatorio:* {fila[6]}"
         )
+        bot.edit_message_text(confirmacion, chat_id=message.chat.id, message_id=msg_espera.message_id, parse_mode="Markdown")
+
     except Exception as e:
-        await update.message.reply_text(f"❌ Error al procesar: {e}")
+        bot.edit_message_text(f"❌ Error al procesar: {e}", chat_id=message.chat.id, message_id=msg_espera.message_id)
 
-async def revisar_vencimientos(context: ContextTypes.DEFAULT_TYPE):
-    registros = ws.get_all_records()
-    ahora = datetime.now()
-    for idx, row in enumerate(registros, start=2):
-        if row["Estado"] in ["Por pedir", "Esperando"] and row["Alertado"] == "NO":
-            try:
-                dt_alerta = datetime.strptime(str(row["Hora_Alerta"]), "%Y-%m-%d %H:%M")
-                if ahora >= dt_alerta:
-                    await context.bot.send_message(
-                        chat_id=TU_CHAT_ID,
-                        text=(
-                            f"⏰ *¿Te contestaron la cotización?*\n\n"
-                            f"🆔 *{row['ID']}* — *{row['Cliente']}*\n"
-                            f"📦 {row['Detalle']}\n"
-                            f"👉 Derivado a: _{row['Derivado_A']}_\n\n"
-                            f"Entrá al tablero para pasarla o posponer 1 hora."
-                        ),
-                        parse_mode="Markdown"
-                    )
-                    ws.update_cell(idx, 10, "SI")  # Marca Alertado = SI
-                    ws.update_cell(idx, 9, "rosa") # Pinta la tarjeta en rosa
-            except Exception:
-                continue
+alertas_enviadas = set()
 
-def main():
-    app = Application.builder().token(TELEGRAM_TOKEN).build()
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, recibir_mensaje))
-    # Revisa vencimientos cada 10 minutos (600 segundos)
-    app.job_queue.run_repeating(revisar_vencimientos, interval=600, first=15)
-    print("🤖 Bot de Cotizaciones activo...")
-    app.run_polling()
+def revisar_recordatorios():
+    while True:
+        try:
+            ws = conectar_hoja()
+            registros = ws.get_all_records()
+            ahora = datetime.now()
+
+            for row in registros:
+                row_id = str(row.get("ID", ""))
+                estado = str(row.get("Estado", ""))
+                rec_str = str(row.get("Recordatorio", "")).strip()
+
+                if estado in ["Por Cotizar", "Cotizado", "Seguimiento"] and rec_str and row_id not in alertas_enviadas:
+                    try:
+                        dt_rec = datetime.strptime(rec_str, "%Y-%m-%d %H:%M")
+                        if dt_rec <= ahora:
+                            alerta = (
+                                f"🚨 *RECORDATORIO DE COTIZACIÓN*\n"
+                                f"👤 *Cliente:* {row.get('Cliente')}\n"
+                                f"🚚 *Ruta:* {row.get('Ruta_Carga')}\n"
+                                f"📌 *Estado:* {estado}\n"
+                                f"📱 *Tel:* {row.get('Telefono') or 'Sin teléfono'}"
+                            )
+                            bot.send_message(TU_CHAT_ID, alerta, parse_mode="Markdown")
+                            alertas_enviadas.add(row_id)
+                    except ValueError:
+                        pass
+        except Exception as e:
+            print(f"Error revisando recordatorios: {e}")
+
+        time.sleep(600)
+
+# Micro-servidor web para mantener activo el servicio gratuito en Render
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"Bot Cotizaciones OK")
+    def log_message(self, format, *args):
+        pass
+
+def iniciar_servidor_web():
+    puerto = int(os.environ.get("PORT", 10000))
+    server = HTTPServer(("0.0.0.0", puerto), HealthHandler)
+    server.serve_forever()
 
 if __name__ == "__main__":
-    main()
+    threading.Thread(target=iniciar_servidor_web, daemon=True).start()
+    threading.Thread(target=revisar_recordatorios, daemon=True).start()
+    print("🤖 Bot de Cotizaciones 24/7 iniciado...")
+    bot.infinity_polling(timeout=60, long_polling_timeout=60)
