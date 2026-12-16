@@ -1,76 +1,206 @@
+import os
 import streamlit as st
 import pandas as pd
 import gspread
 from google.oauth2.service_account import Credentials
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import urllib.parse
 
-# --- 1. CONFIGURACIÓN DE PÁGINA ---
+# --- 1. CONFIGURACIÓN DE PÁGINA Y ZONA HORARIA ---
+TZ_ARG = timezone(timedelta(hours=-3))
+
+def ahora_arg():
+    return datetime.now(TZ_ARG).replace(tzinfo=None)
+
 st.set_page_config(
-    page_title="Agenda de Cotizaciones",
-    page_icon="📋",
+    page_title="Logincor | Tablero de Cotizaciones",
+    page_icon="🚚",
     layout="wide",
     initial_sidebar_state="collapsed"
 )
 
-# --- 2. BLOQUEO DE SEGURIDAD POR PIN ---
+# --- 2. ESTILOS CORPORATIVOS LOGINCOR ---
+st.markdown("""
+<style>
+    /* Fondo general limpio corporativo */
+    .stApp {
+        background-color: #F4F7FA;
+        color: #102A43;
+    }
+
+    /* Encabezado institucional Logincor */
+    .logincor-banner {
+        background: linear-gradient(135deg, #0A2540 0%, #103A63 75%, #0052CC 100%);
+        border-bottom: 4px solid #D92D20;
+        border-radius: 12px;
+        padding: 18px 26px;
+        margin-bottom: 20px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        box-shadow: 0 4px 12px rgba(10, 37, 64, 0.15);
+    }
+    .logincor-brand {
+        display: flex;
+        align-items: center;
+        gap: 16px;
+    }
+    .logincor-title {
+        color: #FFFFFF;
+        font-size: 1.55rem;
+        font-weight: 800;
+        letter-spacing: 0.5px;
+        margin: 0;
+        line-height: 1.2;
+    }
+    .logincor-subtitle {
+        color: #BCCCDC;
+        font-size: 0.88rem;
+        margin: 3px 0 0 0;
+        font-weight: 500;
+    }
+    .logincor-tag {
+        background-color: #D92D20;
+        color: #FFFFFF;
+        padding: 5px 12px;
+        border-radius: 20px;
+        font-size: 0.78rem;
+        font-weight: 700;
+        letter-spacing: 0.6px;
+        text-transform: uppercase;
+    }
+
+    /* Tarjetas de métricas superiores */
+    div[data-testid="stMetric"] {
+        background-color: #FFFFFF;
+        border: 1px solid #D9E2EC;
+        border-top: 4px solid #0052CC;
+        border-radius: 10px;
+        padding: 12px 16px;
+        box-shadow: 0 2px 6px rgba(16, 42, 67, 0.06);
+    }
+    div[data-testid="stMetric"] label {
+        color: #486581 !important;
+        font-weight: 700 !important;
+        font-size: 0.85rem !important;
+    }
+    div[data-testid="stMetric"] div[data-testid="stMetricValue"] {
+        color: #0A2540 !important;
+        font-weight: 800 !important;
+    }
+
+    /* Tarjetas de cotizaciones */
+    .card {
+        background-color: #FFFFFF;
+        border-radius: 10px;
+        padding: 16px;
+        margin-bottom: 10px;
+        border: 1px solid #D9E2EC;
+        border-left: 6px solid #0052CC;
+        box-shadow: 0 3px 8px rgba(16, 42, 67, 0.07);
+    }
+    .card-vencida {
+        border-left-color: #D92D20 !important;
+        background-color: #FFFBFB;
+    }
+    .card-hoy {
+        border-left-color: #F59E0B !important;
+    }
+    .card-cerrada {
+        border-left-color: #059669 !important;
+        opacity: 0.88;
+    }
+    .card-header {
+        font-size: 1.08rem;
+        font-weight: 800;
+        color: #0A2540;
+        margin-bottom: 5px;
+    }
+    .card-sub {
+        font-size: 0.83rem;
+        color: #486581;
+        margin-bottom: 10px;
+        font-weight: 500;
+    }
+    .card-body {
+        font-size: 0.92rem;
+        color: #102A43;
+        line-height: 1.45;
+    }
+    .badge {
+        display: inline-block;
+        padding: 3px 9px;
+        border-radius: 12px;
+        font-size: 0.74rem;
+        font-weight: 700;
+        background-color: #E6F0FF;
+        color: #0052CC;
+        margin-right: 6px;
+        border: 1px solid #B3D4FF;
+    }
+    .badge-vencida {
+        background-color: #FEE2E2;
+        color: #B91C1C;
+        border-color: #FCA5A5;
+    }
+    .badge-cerrada {
+        background-color: #D1FAE5;
+        color: #047857;
+        border-color: #6EE7B7;
+    }
+
+    /* Botones primarios corporativos */
+    button[kind="primary"] {
+        background-color: #0052CC !important;
+        border-color: #0052CC !important;
+        color: #FFFFFF !important;
+        font-weight: 700 !important;
+    }
+    button[kind="primary"]:hover {
+        background-color: #0A2540 !important;
+        border-color: #0A2540 !important;
+    }
+
+    /* Caja de login PIN */
+    .login-box {
+        background: #FFFFFF;
+        border-top: 5px solid #0A2540;
+        border-radius: 12px;
+        padding: 24px;
+        box-shadow: 0 4px 14px rgba(10, 37, 64, 0.12);
+        max-width: 420px;
+        margin: 40px auto 15px auto;
+        text-align: center;
+    }
+</style>
+""", unsafe_allow_html=True)
+
+# --- 3. BLOQUEO DE SEGURIDAD POR PIN ---
 if "autenticado" not in st.session_state:
     st.session_state.autenticado = False
 
 if not st.session_state.autenticado:
-    st.markdown("### 🔒 Acceso Restringido")
-    pin_ingresado = st.text_input("Ingresá tu PIN de acceso", type="password", max_chars=8)
-    if pin_ingresado:
-        pin_correcto = str(st.secrets.get("PIN_ACCESO", "1234"))
-        if pin_ingresado == pin_correcto:
-            st.session_state.autenticado = True
-            st.rerun()
-        else:
-            st.error("PIN incorrecto.")
+    st.markdown("""
+    <div class="login-box">
+        <div style="font-size: 1.5rem; font-weight: 800; color: #0A2540; letter-spacing: 1px;">
+            LOGINCOR <span style="color: #D92D20;">●</span>
+        </div>
+        <div style="font-size: 0.85rem; color: #486581; margin-top: 4px;">
+            Gestión Comercial & Cotizaciones de Transporte
+        </div>
+    </div>
+    """, unsafe_allow_html=True)
+    _, col_pin, _ = st.columns([1.2, 1, 1.2])
+    with col_pin:
+        pin_ingresado = st.text_input("🔒 Ingresá tu PIN de acceso", type="password", max_chars=8)
+        if pin_ingresado:
+            pin_correcto = str(st.secrets.get("PIN_ACCESO", "1234"))
+            if pin_ingresado == pin_correcto:
+                st.session_state.autenticado = True
+                st.rerun()
+            else:
+                st.error("PIN incorrecto.")
     st.stop()
-
-# --- 3. ESTILOS VISUALES (TARJETAS COMPACTAS) ---
-st.markdown("""
-<style>
-    .card {
-        background-color: #1E2129;
-        border-radius: 10px;
-        padding: 14px;
-        margin-bottom: 12px;
-        border-left: 5px solid #4A90E2;
-        box-shadow: 0 2px 5px rgba(0,0,0,0.2);
-    }
-    .card-vencida { border-left-color: #FF4B4B !important; }
-    .card-hoy { border-left-color: #FFA500 !important; }
-    .card-cerrada { border-left-color: #00C851 !important; opacity: 0.85; }
-    .card-header {
-        font-size: 1.05rem;
-        font-weight: 700;
-        color: #FFFFFF;
-        margin-bottom: 4px;
-    }
-    .card-sub {
-        font-size: 0.85rem;
-        color: #A0AAB5;
-        margin-bottom: 8px;
-    }
-    .card-body {
-        font-size: 0.92rem;
-        color: #E0E6ED;
-        margin-bottom: 10px;
-    }
-    .badge {
-        display: inline-block;
-        padding: 2px 8px;
-        border-radius: 12px;
-        font-size: 0.75rem;
-        font-weight: 600;
-        background-color: #2C313C;
-        color: #FFD166;
-        margin-right: 6px;
-    }
-</style>
-""", unsafe_allow_html=True)
 
 # --- 4. CONEXIÓN A GOOGLE SHEETS ---
 NOMBRE_PLANILLA = "Agenda_Cotizaciones"
@@ -95,8 +225,7 @@ def conectar_hoja():
     except gspread.WorksheetNotFound:
         ws = sh.add_worksheet(title=NOMBRE_HOJA, rows=1000, cols=10)
         ws.append_row(COLUMNAS_ESPERADAS)
-    
-    # Verificar encabezados si la hoja estaba vacía
+
     primera_fila = ws.row_values(1)
     if not primera_fila:
         ws.append_row(COLUMNAS_ESPERADAS)
@@ -115,7 +244,7 @@ def cargar_datos():
 
 def agregar_cotizacion(cliente, telefono, ruta_carga, estado, recordatorio, monto, notas):
     ws = conectar_hoja()
-    ahora = datetime.now()
+    ahora = ahora_arg()
     nuevo_id = ahora.strftime("%Y%m%d%H%M%S")
     fecha_str = ahora.strftime("%Y-%m-%d %H:%M")
     fila = [
@@ -144,14 +273,46 @@ def link_whatsapp(telefono, cliente, ruta):
         return None
     if not tel_limpio.startswith("54"):
         tel_limpio = "549" + tel_limpio
-    texto = f"Hola {cliente}, te escribo por la cotización de {ruta}."
+    texto = f"Hola {cliente}, te escribo desde Logincor por la cotización de {ruta}."
     return f"https://wa.me/{tel_limpio}?text={urllib.parse.quote(texto)}"
 
-# --- 5. INTERFAZ PRINCIPAL ---
-col_tit, col_btn = st.columns([5, 1])
-with col_tit:
-    st.title("📋 Tablero de Seguimiento & Cotizaciones")
-with col_btn:
+# --- 5. ENCABEZADO CORPORATIVO LOGINCOR ---
+col_head, col_act = st.columns([5.2, 1])
+with col_head:
+    if os.path.exists("logo_logincor.png"):
+        c_logo, c_txt = st.columns([1.2, 4.5])
+        with c_logo:
+            st.image("logo_logincor.png", use_container_width=True)
+        with c_txt:
+            st.markdown("""
+            <div class="logincor-banner">
+                <div>
+                    <div class="logincor-title">Tablero de Cotizaciones & Seguimiento</div>
+                    <div class="logincor-subtitle">Logincor Transporte & Logística • Gestión Comercial</div>
+                </div>
+                <div class="logincor-tag">Operativo 24/7</div>
+            </div>
+            """, unsafe_allow_html=True)
+    else:
+        st.markdown("""
+        <div class="logincor-banner">
+            <div class="logincor-brand">
+                <svg width="46" height="46" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+                    <rect width="48" height="48" rx="10" fill="#FFFFFF"/>
+                    <path d="M11 13H18V30H35V36H11V13Z" fill="#0A2540"/>
+                    <path d="M23 13H37L32 23H23V13Z" fill="#D92D20"/>
+                </svg>
+                <div>
+                    <div class="logincor-title">LOGINCOR • Tablero de Cotizaciones</div>
+                    <div class="logincor-subtitle">Transporte de Cargas Generales & Logística Integral</div>
+                </div>
+            </div>
+            <div class="logincor-tag">Gestión Comercial</div>
+        </div>
+        """, unsafe_allow_html=True)
+
+with col_act:
+    st.write("")
     st.write("")
     if st.button("🔄 Actualizar", use_container_width=True):
         st.rerun()
@@ -159,6 +320,7 @@ with col_btn:
 # Formulario desplegable de carga rápida
 with st.expander("➕ Cargar nueva cotización rápido", expanded=False):
     with st.form("form_nueva_cotizacion", clear_on_submit=True):
+        ahora_form = ahora_arg()
         c1, c2, c3 = st.columns([2, 1.5, 2.5])
         cliente_in = c1.text_input("Cliente / Empresa *")
         tel_in = c2.text_input("WhatsApp (ej: 3512345678)")
@@ -166,12 +328,12 @@ with st.expander("➕ Cargar nueva cotización rápido", expanded=False):
 
         c4, c5, c6, c7 = st.columns([1.5, 1.5, 1.5, 2.5])
         estado_in = c4.selectbox("Estado", ["Por Cotizar", "Cotizado", "Seguimiento", "Cerrado / Ganado", "Perdido"])
-        rec_fecha = c5.date_input("Fecha recordatorio", value=datetime.now().date())
-        rec_hora = c6.time_input("Hora recordatorio", value=(datetime.now() + timedelta(hours=2)).time())
+        rec_fecha = c5.date_input("Fecha recordatorio", value=ahora_form.date())
+        rec_hora = c6.time_input("Hora recordatorio", value=(ahora_form + timedelta(hours=2)).time())
         monto_in = c7.text_input("Tarifa / Monto ($)", placeholder="Ej: $ 450.000 + IVA")
 
         notas_in = st.text_input("Notas / Detalles (bultos, m3, peso, condiciones)")
-        enviado = st.form_submit_button("💾 Guardar en Agenda", type="primary", use_container_width=True)
+        enviado = st.form_submit_button("💾 Guardar en Agenda Logincor", type="primary", use_container_width=True)
 
         if enviado:
             if not cliente_in or not ruta_in:
@@ -214,7 +376,7 @@ if busqueda:
     )
     df_filtrado = df_filtrado[mask]
 
-ahora = datetime.now()
+ahora = ahora_arg()
 hoy_str = ahora.strftime("%Y-%m-%d")
 
 # Evaluar urgencia de recordatorio
@@ -254,25 +416,28 @@ else:
         col_actual = cols[idx % 3]
         with col_actual:
             clase_extra = ""
+            clase_badge = ""
             etiqueta_alerta = f"⏰ {row['Recordatorio']}" if row['Recordatorio'] else "Sin alarma"
             if row["Estado"] == "Cerrado / Ganado":
                 clase_extra = "card-cerrada"
+                clase_badge = "badge-cerrada"
                 etiqueta_alerta = "✅ Cerrada"
             elif row["Urgencia"] == "vencida":
                 clase_extra = "card-vencida"
+                clase_badge = "badge-vencida"
                 etiqueta_alerta = f"🚨 VENCIDA ({row['Recordatorio']})"
             elif row["Urgencia"] == "hoy":
                 clase_extra = "card-hoy"
                 etiqueta_alerta = f"⚡ HOY ({row['Recordatorio']})"
 
-            monto_txt = f" | 💰 {row['Monto']}" if str(row['Monto']).strip() else ""
-            notas_txt = f"<br><i>📝 {row['Notas']}</i>" if str(row['Notas']).strip() else ""
+            monto_txt = f" | 💰 <b>{row['Monto']}</b>" if str(row['Monto']).strip() else ""
+            notas_txt = f"<br><span style='color:#486581;'>📝 <i>{row['Notas']}</i></span>" if str(row['Notas']).strip() else ""
 
             st.markdown(f"""
             <div class="card {clase_extra}">
                 <div class="card-header">{row['Cliente']}</div>
                 <div class="card-sub">
-                    <span class="badge">{row['Estado']}</span> {etiqueta_alerta}{monto_txt}
+                    <span class="badge {clase_badge}">{row['Estado']}</span> {etiqueta_alerta}{monto_txt}
                 </div>
                 <div class="card-body">
                     🚚 <b>{row['Ruta_Carga']}</b>{notas_txt}
