@@ -1,4 +1,5 @@
 import os
+import base64
 import streamlit as st
 import pandas as pd
 import gspread
@@ -14,10 +15,18 @@ def ahora_arg():
 
 st.set_page_config(
     page_title="LOGINCOR | Gestión Comercial & Cotizaciones",
-    page_icon="🟠",
+    page_icon="logo_logincor.png" if os.path.exists("logo_logincor.png") else "🟠",
     layout="wide",
     initial_sidebar_state="collapsed"
 )
+
+def obtener_logo_base64(ruta="logo_logincor.png"):
+    if os.path.exists(ruta):
+        with open(ruta, "rb") as f:
+            return base64.b64encode(f.read()).decode("utf-8")
+    return None
+
+LOGO_B64 = obtener_logo_base64()
 
 # --- 2. ESTÉTICA DARK TECH LOGINCOR (logincor.com.ar) ---
 st.markdown("""
@@ -34,21 +43,29 @@ st.markdown("""
 
     /* Encabezado institucional Logincor */
     .logincor-header {
-        background-color: #0B0A1F;
+        background-color: #04031A;
         border: 1px solid #1E1C3D;
         border-radius: 14px;
-        padding: 18px 26px;
+        padding: 14px 26px;
         margin-bottom: 20px;
         display: flex;
         align-items: center;
         justify-content: space-between;
         flex-wrap: wrap;
-        gap: 14px;
+        gap: 16px;
         box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
     }
-    .logincor-logo-wrap {
+    .logincor-img-crop {
+        height: 54px;
+        overflow: hidden;
         display: flex;
-        flex-direction: column;
+        align-items: center;
+    }
+    .logincor-img-crop img {
+        height: 155px;
+        width: auto;
+        object-fit: contain;
+        mix-blend-mode: lighten;
     }
     .logincor-wordmark {
         font-family: 'Arial Black', Impact, sans-serif;
@@ -58,12 +75,9 @@ st.markdown("""
         letter-spacing: -0.5px;
         color: #FFFFFF;
         line-height: 1;
-        display: flex;
-        align-items: center;
     }
     .logincor-o-slash {
         color: #F2542D;
-        margin: 0 1px;
     }
     .logincor-sub-logo {
         font-size: 0.72rem;
@@ -183,7 +197,7 @@ st.markdown("""
         border-color: rgba(16, 185, 129, 0.4);
     }
 
-    /* Botones naranjas estilo Logincor ("Seguí tu envío" / "Pedí tu retiro") */
+    /* Botones naranjas estilo Logincor */
     button[kind="primary"] {
         background-color: #F2542D !important;
         border-color: #F2542D !important;
@@ -198,11 +212,11 @@ st.markdown("""
 
     /* Caja de login PIN */
     .login-box {
-        background: #0D0C24;
+        background: #04031A;
         border: 1px solid #1E1C3D;
         border-top: 4px solid #F2542D;
         border-radius: 14px;
-        padding: 28px 24px;
+        padding: 24px;
         box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
         max-width: 420px;
         margin: 40px auto 15px auto;
@@ -216,16 +230,29 @@ if "autenticado" not in st.session_state:
     st.session_state.autenticado = False
 
 if not st.session_state.autenticado:
-    st.markdown("""
-    <div class="login-box">
-        <div style="font-family: 'Arial Black', sans-serif; font-size: 1.75rem; font-weight: 900; font-style: italic; color: #FFFFFF;">
-            L<span style="color:#F2542D;">O</span>GINC<span style="color:#F2542D;">O</span>R
+    if LOGO_B64:
+        st.markdown(f"""
+        <div class="login-box">
+            <div class="logincor-img-crop" style="justify-content:center; height:64px;">
+                <img src="data:image/png;base64,{LOGO_B64}" alt="LOGINCOR">
+            </div>
+            <div style="font-size: 0.8rem; color: #94A3B8; margin-top: 8px; letter-spacing: 0.5px;">
+                Gestión Comercial & Cotizaciones
+            </div>
         </div>
-        <div style="font-size: 0.8rem; color: #94A3B8; margin-top: 4px; letter-spacing: 0.5px;">
-            Soluciones Logísticas • Gestión Comercial
+        """, unsafe_allow_html=True)
+    else:
+        st.markdown("""
+        <div class="login-box">
+            <div style="font-family: 'Arial Black', sans-serif; font-size: 1.75rem; font-weight: 900; font-style: italic; color: #FFFFFF;">
+                L<span style="color:#F2542D;">O</span>GINC<span style="color:#F2542D;">O</span>R
+            </div>
+            <div style="font-size: 0.8rem; color: #94A3B8; margin-top: 4px; letter-spacing: 0.5px;">
+                Soluciones Logísticas • Gestión Comercial
+            </div>
         </div>
-    </div>
-    """, unsafe_allow_html=True)
+        """, unsafe_allow_html=True)
+
     _, col_pin, _ = st.columns([1.2, 1, 1.2])
     with col_pin:
         pin_ingresado = st.text_input("🔒 Ingresá tu PIN de acceso", type="password", max_chars=8)
@@ -315,14 +342,21 @@ def link_whatsapp(telefono, cliente, ruta):
 # --- 5. ENCABEZADO CORPORATIVO LOGINCOR ---
 col_head, col_act = st.columns([5.2, 1])
 with col_head:
-    st.markdown("""
-    <div class="logincor-header">
-        <div class="logincor-logo-wrap">
+    if LOGO_B64:
+        logo_html = f'<div class="logincor-img-crop"><img src="data:image/png;base64,{LOGO_B64}" alt="LOGINCOR"></div>'
+    else:
+        logo_html = """
+        <div>
             <div class="logincor-wordmark">
                 L<span class="logincor-o-slash">O</span>GINC<span class="logincor-o-slash">O</span>R
             </div>
             <div class="logincor-sub-logo">Soluciones Logísticas</div>
         </div>
+        """
+
+    st.markdown(f"""
+    <div class="logincor-header">
+        {logo_html}
         <div class="logincor-hero-text">
             COTIZACIONES <span>EN VIVO</span>
         </div>
