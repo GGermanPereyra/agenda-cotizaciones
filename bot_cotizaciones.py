@@ -1,163 +1,162 @@
 import os
 import json
-import time
 import threading
-from http.server import HTTPServer, BaseHTTPRequestHandler
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
+from flask import Flask
 import telebot
 import gspread
-from google.oauth2.service_account import Credentials
-from google import genai
-from google.genai import types
+from oauth2client.service_account import ServiceAccountCredentials
+import google.generativeai as genai
 
-# --- 1. CONFIGURACIÓN DESDE VARIABLES DE ENTORNO ---
-TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
-TU_CHAT_ID = int(os.environ["TU_CHAT_ID"])
-GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
-GCP_CREDS_JSON = json.loads(os.environ["GCP_CREDS_JSON"])
+# --- CONFIGURACIÓN DE VARIABLES DE ENTORNO ---
+TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
+TU_CHAT_ID = str(os.environ.get("TU_CHAT_ID", "1197921490"))
+GRUPO_ID = str(os.environ.get("GRUPO_ID", "-1005761005368"))
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+SHEET_NAME = os.environ.get("SHEET_NAME", "Cotizaciones_Logincor")
+GOOGLE_CREDS_JSON = os.environ.get("GOOGLE_CREDENTIALS_JSON")
 
-NOMBRE_PLANILLA = "Agenda_Cotizaciones"
-NOMBRE_HOJA = "Cotizaciones"
-TZ_ARG = timezone(timedelta(hours=-3))
+# Chats desde los cuales el bot acepta mensajes (tu privado y el grupo puente)
+CHATS_PERMITIDOS = {TU_CHAT_ID, GRUPO_ID}
 
+# Inicializar Bot y Flask (para UptimeRobot en Render)
 bot = telebot.TeleBot(TELEGRAM_TOKEN)
-client_ai = genai.Client(api_key=GEMINI_API_KEY)
+app = Flask(__name__)
 
-def ahora_arg():
-    return datetime.now(TZ_ARG).replace(tzinfo=None)
+# Configurar Gemini
+if GEMINI_API_KEY:
+    genai.configure(api_key=GEMINI_API_KEY)
+    modelo_ia = genai.GenerativeModel("gemini-1.5-flash")
+else:
+    modelo_ia = None
 
-def conectar_hoja():
-    scopes = [
-        "https://www.googleapis.com/auth/spreadsheets",
-        "https://www.googleapis.com/auth/drive"
+
+def conectar_google_sheets():
+    scope = [
+        "https://spreadsheets.google.com/feeds",
+        "https://www.googleapis.com/auth/drive",
     ]
-    creds = Credentials.from_service_account_info(GCP_CREDS_JSON, scopes=scopes)
-    gc = gspread.authorize(creds)
-    sh = gc.open(NOMBRE_PLANILLA)
-    return sh.worksheet(NOMBRE_HOJA)
+    creds_dict = json.loads(GOOGLE_CREDS_JSON)
+    creds = ServiceAccountCredentials.from_json_keyfile_dict(creds_dict, scope)
+    client = gspread.authorize(creds)
+    return client.open(SHEET_NAME).sheet1
 
-def analizar_mensaje_cotizacion(texto_mensaje):
-    ahora_str = ahora_arg().strftime("%Y-%m-%d %H:%M")
+
+def extraer_datos_cotizacion(texto_mensaje):
+    """Usa Gemini para estructurar el pedido de cotización de transporte."""
+    fecha_hoy = datetime.now().strftime("%d/%m/%Y %H:%M")
+    if not modelo_ia:
+        return {
+            "fecha": fecha_hoy,
+            "cliente": "Sin especificar",
+            "origen": "A confirmar",
+            "destino": "A confirmar",
+            "carga": texto_mensaje,
+            "estado": "Pendiente",
+        }
+
     prompt = f"""
-    Sos un asistente comercial de transporte de cargas generales en Argentina.
-    Extraé los datos de este pedido de cotización reenviado desde WhatsApp.
-    Fecha y hora actual: {ahora_str}.
+    Sos el asistente comercial de Logincor (empresa de transporte de cargas generales en Córdoba, Argentina).
+    Analizá el siguiente mensaje de solicitud de cotización y devolvé ÚNICAMENTE un JSON válido con estas claves exactas:
+    - "cliente": nombre o teléfono del cliente (si dice "Cliente: X - ...", extraé X).
+    - "origen": ciudad/provincia de origen (si no se menciona, poné "A confirmar").
+    - "destino": ciudad/provincia de destino (si no se menciona, poné "A confirmar").
+    - "carga": resumen de bultos, pallets, peso, medidas o tipo de mercadería.
 
-    Devolvé ÚNICAMENTE un JSON válido con estas claves exactas:
-    - "cliente": nombre del cliente o empresa (si no figura, poner "Cliente WhatsApp")
-    - "telefono": número de teléfono/celular limpio solo dígitos (si no figura, poner "")
-    - "ruta_carga": resumen corto de origen, destino y tipo de carga/bultos/peso
-    - "monto": tarifa si se menciona, sino ""
-    - "recordatorio": fecha y hora sugerida de seguimiento en formato "YYYY-MM-DD HH:MM" (por defecto 2 horas después de la hora actual si es horario laboral, o mañana a las 09:00)
-    - "notas": detalles adicionales relevantes (medidas, urgencia, condiciones)
-
-    Mensaje recibido:
-    {texto_mensaje}
+    Mensaje: "{texto_mensaje}"
     """
-    respuesta = client_ai.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            temperature=0.1
-        )
+    try:
+        respuesta = modelo_ia.generate_content(prompt)
+        limpio = respuesta.text.replace("```json", "").replace("```", "").strip()
+        datos = json.loads(limpio)
+        return {
+            "fecha": fecha_hoy,
+            "cliente": datos.get("cliente", "Sin especificar"),
+            "origen": datos.get("origen", "A confirmar"),
+            "destino": datos.get("destino", "A confirmar"),
+            "carga": datos.get("carga", texto_mensaje),
+            "estado": "Pendiente",
+        }
+    except Exception:
+        return {
+            "fecha": fecha_hoy,
+            "cliente": "Revisar manual",
+            "origen": "A confirmar",
+            "destino": "A confirmar",
+            "carga": texto_mensaje,
+            "estado": "Pendiente",
+        }
+
+
+@app.route("/")
+def health_check():
+    return "Agenda Cotizaciones Logincor activa", 200
+
+
+@bot.message_handler(commands=["start", "help"])
+def bienvenida(message):
+    if str(message.chat.id) not in CHATS_PERMITIDOS:
+        return
+    bot.send_message(
+        TU_CHAT_ID,
+        "🚛 *Agenda Cotizaciones Logincor* lista.\n"
+        "Escuchando pedidos directos y desde el puente de WhatsApp Business.",
+        parse_mode="Markdown",
     )
-    return json.loads(respuesta.text)
+
 
 @bot.message_handler(func=lambda message: True)
-def recibir_pedido(message):
-    if message.chat.id != TU_CHAT_ID:
+def procesar_cotizacion(message):
+    chat_actual = str(message.chat.id)
+
+    # Ignorar chats no autorizados
+    if chat_actual not in CHATS_PERMITIDOS:
         return
 
-    texto = message.text or message.caption or ""
+    texto = message.text or ""
     if not texto.strip():
-        bot.reply_to(message, "⚠️ Reenviame un mensaje con texto para poder extraer la cotización.")
         return
 
-    msg_espera = bot.reply_to(message, "⏳ Analizando pedido y guardando en la agenda...")
+    # Si viene del grupo puente, nos aseguramos de procesar lo que envía Puente_Logincor_bot
+    # (o cualquier mensaje tuyo de prueba en el grupo)
+    datos = extraer_datos_cotizacion(texto)
 
     try:
-        datos = analizar_mensaje_cotizacion(texto)
-        ws = conectar_hoja()
-        ahora = ahora_arg()
-        nuevo_id = ahora.strftime("%Y%m%d%H%M%S")
-        fecha_ingreso = ahora.strftime("%Y-%m-%d %H:%M")
-
+        hoja = conectar_google_sheets()
         fila = [
-            nuevo_id,
-            fecha_ingreso,
-            datos.get("cliente", "Cliente WhatsApp"),
-            str(datos.get("telefono", "")),
-            datos.get("ruta_carga", texto[:60]),
-            "Por Cotizar",
-            datos.get("recordatorio", (ahora + timedelta(hours=2)).strftime("%Y-%m-%d %H:%M")),
-            str(datos.get("monto", "")),
-            datos.get("notas", "")
+            datos["fecha"],
+            datos["cliente"],
+            datos["origen"],
+            datos["destino"],
+            datos["carga"],
+            datos["estado"],
         ]
-        ws.append_row(fila)
+        hoja.append_row(fila)
 
-        confirmacion = (
+        resumen = (
             f"✅ *Cotización agendada*\n"
-            f"👤 *Cliente:* {fila[2]}\n"
-            f"📱 *Tel:* {fila[3] or 'No detectado'}\n"
-            f"🚚 *Ruta/Carga:* {fila[4]}\n"
-            f"⏰ *Recordatorio:* {fila[6]}"
+            f"👤 *Cliente:* {datos['cliente']}\n"
+            f"📍 *Ruta:* {datos['origen']} ➔ {datos['destino']}\n"
+            f"📦 *Carga:* {datos['carga']}\n"
+            f"🕒 *Fecha:* {datos['fecha']}"
         )
-        bot.edit_message_text(confirmacion, chat_id=message.chat.id, message_id=msg_espera.message_id, parse_mode="Markdown")
+        # Siempre envía la confirmación a tu chat privado para no ensucian el grupo puente
+        bot.send_message(TU_CHAT_ID, resumen, parse_mode="Markdown")
 
     except Exception as e:
-        bot.edit_message_text(f"❌ Error al procesar: {e}", chat_id=message.chat.id, message_id=msg_espera.message_id)
+        bot.send_message(
+            TU_CHAT_ID,
+            f"⚠️ Llegó el pedido de *{datos['cliente']}*, pero falló al guardar en Google Sheets:\n`{e}`",
+            parse_mode="Markdown",
+        )
 
-alertas_enviadas = set()
 
-def revisar_recordatorios():
-    while True:
-        try:
-            ws = conectar_hoja()
-            registros = ws.get_all_records()
-            ahora = ahora_arg()
+def iniciar_bot():
+    bot.infinity_polling(timeout=60, long_polling_timeout=60)
 
-            for row in registros:
-                row_id = str(row.get("ID", ""))
-                estado = str(row.get("Estado", ""))
-                rec_str = str(row.get("Recordatorio", "")).strip()
-
-                if estado in ["Por Cotizar", "Cotizado", "Seguimiento"] and rec_str and row_id not in alertas_enviadas:
-                    try:
-                        dt_rec = datetime.strptime(rec_str, "%Y-%m-%d %H:%M")
-                        if dt_rec <= ahora:
-                            alerta = (
-                                f"🚨 *RECORDATORIO DE COTIZACIÓN*\n"
-                                f"👤 *Cliente:* {row.get('Cliente')}\n"
-                                f"🚚 *Ruta:* {row.get('Ruta_Carga')}\n"
-                                f"📌 *Estado:* {estado}\n"
-                                f"📱 *Tel:* {row.get('Telefono') or 'Sin teléfono'}"
-                            )
-                            bot.send_message(TU_CHAT_ID, alerta, parse_mode="Markdown")
-                            alertas_enviadas.add(row_id)
-                    except ValueError:
-                        pass
-        except Exception as e:
-            print(f"Error revisando recordatorios: {e}")
-
-        time.sleep(600)
-
-# Micro-servidor web para mantener activo el servicio gratuito en Render
-class HealthHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.end_headers()
-        self.wfile.write(b"Bot Cotizaciones OK")
-    def log_message(self, format, *args):
-        pass
-
-def iniciar_servidor_web():
-    puerto = int(os.environ.get("PORT", 10000))
-    server = HTTPServer(("0.0.0.0", puerto), HealthHandler)
-    server.serve_forever()
 
 if __name__ == "__main__":
-    threading.Thread(target=iniciar_servidor_web, daemon=True).start()
-    threading.Thread(target=revisar_recordatorios, daemon=True).start()
-    print("🤖 Bot de Cotizaciones 24/7 iniciado...")
-    bot.infinity_polling(timeout=60, long_polling_timeout=60)
+    hilo_bot = threading.Thread(target=iniciar_bot, daemon=True)
+    hilo_bot.start()
+    puerto = int(os.environ.get("PORT", 10000))
+    app.run(host="0.0.0.0", port=puerto)
