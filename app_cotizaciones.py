@@ -13,161 +13,197 @@ def ahora_arg():
     return datetime.now(TZ_ARG).replace(tzinfo=None)
 
 st.set_page_config(
-    page_title="Logincor | Tablero de Cotizaciones",
-    page_icon="🚚",
+    page_title="LOGINCOR | Gestión Comercial & Cotizaciones",
+    page_icon="🟠",
     layout="wide",
     initial_sidebar_state="collapsed"
 )
 
-# --- 2. ESTILOS CORPORATIVOS LOGINCOR ---
+# --- 2. ESTÉTICA DARK TECH LOGINCOR (logincor.com.ar) ---
 st.markdown("""
 <style>
-    /* Fondo general limpio corporativo */
+    /* Fondo oscuro azul medianoche con grilla sutil estilo mapa/logística */
     .stApp {
-        background-color: #F4F7FA;
-        color: #102A43;
+        background-color: #060516;
+        background-image:
+            linear-gradient(rgba(255, 255, 255, 0.03) 1px, transparent 1px),
+            linear-gradient(90deg, rgba(255, 255, 255, 0.03) 1px, transparent 1px);
+        background-size: 38px 38px;
+        color: #F8FAFC;
     }
 
     /* Encabezado institucional Logincor */
-    .logincor-banner {
-        background: linear-gradient(135deg, #0A2540 0%, #103A63 75%, #0052CC 100%);
-        border-bottom: 4px solid #D92D20;
-        border-radius: 12px;
+    .logincor-header {
+        background-color: #0B0A1F;
+        border: 1px solid #1E1C3D;
+        border-radius: 14px;
         padding: 18px 26px;
         margin-bottom: 20px;
         display: flex;
         align-items: center;
         justify-content: space-between;
-        box-shadow: 0 4px 12px rgba(10, 37, 64, 0.15);
+        flex-wrap: wrap;
+        gap: 14px;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
     }
-    .logincor-brand {
+    .logincor-logo-wrap {
+        display: flex;
+        flex-direction: column;
+    }
+    .logincor-wordmark {
+        font-family: 'Arial Black', Impact, sans-serif;
+        font-size: 1.85rem;
+        font-weight: 900;
+        font-style: italic;
+        letter-spacing: -0.5px;
+        color: #FFFFFF;
+        line-height: 1;
         display: flex;
         align-items: center;
-        gap: 16px;
     }
-    .logincor-title {
-        color: #FFFFFF;
-        font-size: 1.55rem;
+    .logincor-o-slash {
+        color: #F2542D;
+        margin: 0 1px;
+    }
+    .logincor-sub-logo {
+        font-size: 0.72rem;
+        color: #94A3B8;
+        letter-spacing: 0.8px;
+        margin-top: 3px;
+        text-align: right;
+    }
+    .logincor-hero-text {
+        font-size: 1.35rem;
         font-weight: 800;
-        letter-spacing: 0.5px;
-        margin: 0;
-        line-height: 1.2;
-    }
-    .logincor-subtitle {
-        color: #BCCCDC;
-        font-size: 0.88rem;
-        margin: 3px 0 0 0;
-        font-weight: 500;
-    }
-    .logincor-tag {
-        background-color: #D92D20;
-        color: #FFFFFF;
-        padding: 5px 12px;
-        border-radius: 20px;
-        font-size: 0.78rem;
-        font-weight: 700;
-        letter-spacing: 0.6px;
+        letter-spacing: 0.4px;
         text-transform: uppercase;
+        color: #FFFFFF;
+    }
+    .logincor-hero-text span {
+        color: #F2542D;
+    }
+
+    /* Píldora verde estilo "FLOTA ACTIVA" */
+    .status-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        background-color: rgba(16, 185, 129, 0.08);
+        border: 1px solid rgba(16, 185, 129, 0.35);
+        color: #10B981;
+        padding: 6px 14px;
+        border-radius: 999px;
+        font-size: 0.75rem;
+        font-weight: 700;
+        letter-spacing: 1px;
+        text-transform: uppercase;
+    }
+    .status-dot {
+        width: 8px;
+        height: 8px;
+        background-color: #10B981;
+        border-radius: 50%;
+        box-shadow: 0 0 8px #10B981;
     }
 
     /* Tarjetas de métricas superiores */
     div[data-testid="stMetric"] {
-        background-color: #FFFFFF;
-        border: 1px solid #D9E2EC;
-        border-top: 4px solid #0052CC;
-        border-radius: 10px;
-        padding: 12px 16px;
-        box-shadow: 0 2px 6px rgba(16, 42, 67, 0.06);
+        background-color: #0D0C24;
+        border: 1px solid #1E1C3D;
+        border-radius: 12px;
+        padding: 14px 18px;
+        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.3);
     }
     div[data-testid="stMetric"] label {
-        color: #486581 !important;
-        font-weight: 700 !important;
+        color: #94A3B8 !important;
+        font-weight: 600 !important;
         font-size: 0.85rem !important;
     }
     div[data-testid="stMetric"] div[data-testid="stMetricValue"] {
-        color: #0A2540 !important;
+        color: #FFFFFF !important;
         font-weight: 800 !important;
     }
 
     /* Tarjetas de cotizaciones */
     .card {
-        background-color: #FFFFFF;
-        border-radius: 10px;
+        background-color: #0D0C24;
+        border-radius: 12px;
         padding: 16px;
         margin-bottom: 10px;
-        border: 1px solid #D9E2EC;
-        border-left: 6px solid #0052CC;
-        box-shadow: 0 3px 8px rgba(16, 42, 67, 0.07);
+        border: 1px solid #1E1C3D;
+        border-left: 4px solid #F2542D;
+        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
     }
     .card-vencida {
-        border-left-color: #D92D20 !important;
-        background-color: #FFFBFB;
+        border-left-color: #EF4444 !important;
+        border-color: rgba(239, 68, 68, 0.4) !important;
     }
     .card-hoy {
         border-left-color: #F59E0B !important;
     }
     .card-cerrada {
-        border-left-color: #059669 !important;
-        opacity: 0.88;
+        border-left-color: #10B981 !important;
+        opacity: 0.85;
     }
     .card-header {
         font-size: 1.08rem;
         font-weight: 800;
-        color: #0A2540;
-        margin-bottom: 5px;
+        color: #FFFFFF;
+        margin-bottom: 6px;
     }
     .card-sub {
-        font-size: 0.83rem;
-        color: #486581;
+        font-size: 0.82rem;
+        color: #94A3B8;
         margin-bottom: 10px;
-        font-weight: 500;
     }
     .card-body {
         font-size: 0.92rem;
-        color: #102A43;
+        color: #E2E8F0;
         line-height: 1.45;
     }
     .badge {
         display: inline-block;
-        padding: 3px 9px;
-        border-radius: 12px;
+        padding: 3px 10px;
+        border-radius: 999px;
         font-size: 0.74rem;
         font-weight: 700;
-        background-color: #E6F0FF;
-        color: #0052CC;
+        background-color: rgba(242, 84, 45, 0.15);
+        color: #F2542D;
+        border: 1px solid rgba(242, 84, 45, 0.4);
         margin-right: 6px;
-        border: 1px solid #B3D4FF;
     }
     .badge-vencida {
-        background-color: #FEE2E2;
-        color: #B91C1C;
-        border-color: #FCA5A5;
+        background-color: rgba(239, 68, 68, 0.18);
+        color: #F87171;
+        border-color: rgba(239, 68, 68, 0.45);
     }
     .badge-cerrada {
-        background-color: #D1FAE5;
-        color: #047857;
-        border-color: #6EE7B7;
+        background-color: rgba(16, 185, 129, 0.15);
+        color: #34D399;
+        border-color: rgba(16, 185, 129, 0.4);
     }
 
-    /* Botones primarios corporativos */
+    /* Botones naranjas estilo Logincor ("Seguí tu envío" / "Pedí tu retiro") */
     button[kind="primary"] {
-        background-color: #0052CC !important;
-        border-color: #0052CC !important;
+        background-color: #F2542D !important;
+        border-color: #F2542D !important;
         color: #FFFFFF !important;
         font-weight: 700 !important;
+        border-radius: 10px !important;
     }
     button[kind="primary"]:hover {
-        background-color: #0A2540 !important;
-        border-color: #0A2540 !important;
+        background-color: #D9411E !important;
+        border-color: #D9411E !important;
     }
 
     /* Caja de login PIN */
     .login-box {
-        background: #FFFFFF;
-        border-top: 5px solid #0A2540;
-        border-radius: 12px;
-        padding: 24px;
-        box-shadow: 0 4px 14px rgba(10, 37, 64, 0.12);
+        background: #0D0C24;
+        border: 1px solid #1E1C3D;
+        border-top: 4px solid #F2542D;
+        border-radius: 14px;
+        padding: 28px 24px;
+        box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
         max-width: 420px;
         margin: 40px auto 15px auto;
         text-align: center;
@@ -182,11 +218,11 @@ if "autenticado" not in st.session_state:
 if not st.session_state.autenticado:
     st.markdown("""
     <div class="login-box">
-        <div style="font-size: 1.5rem; font-weight: 800; color: #0A2540; letter-spacing: 1px;">
-            LOGINCOR <span style="color: #D92D20;">●</span>
+        <div style="font-family: 'Arial Black', sans-serif; font-size: 1.75rem; font-weight: 900; font-style: italic; color: #FFFFFF;">
+            L<span style="color:#F2542D;">O</span>GINC<span style="color:#F2542D;">O</span>R
         </div>
-        <div style="font-size: 0.85rem; color: #486581; margin-top: 4px;">
-            Gestión Comercial & Cotizaciones de Transporte
+        <div style="font-size: 0.8rem; color: #94A3B8; margin-top: 4px; letter-spacing: 0.5px;">
+            Soluciones Logísticas • Gestión Comercial
         </div>
     </div>
     """, unsafe_allow_html=True)
@@ -279,42 +315,28 @@ def link_whatsapp(telefono, cliente, ruta):
 # --- 5. ENCABEZADO CORPORATIVO LOGINCOR ---
 col_head, col_act = st.columns([5.2, 1])
 with col_head:
-    if os.path.exists("logo_logincor.png"):
-        c_logo, c_txt = st.columns([1.2, 4.5])
-        with c_logo:
-            st.image("logo_logincor.png", use_container_width=True)
-        with c_txt:
-            st.markdown("""
-            <div class="logincor-banner">
-                <div>
-                    <div class="logincor-title">Tablero de Cotizaciones & Seguimiento</div>
-                    <div class="logincor-subtitle">Logincor Transporte & Logística • Gestión Comercial</div>
-                </div>
-                <div class="logincor-tag">Operativo 24/7</div>
+    st.markdown("""
+    <div class="logincor-header">
+        <div class="logincor-logo-wrap">
+            <div class="logincor-wordmark">
+                L<span class="logincor-o-slash">O</span>GINC<span class="logincor-o-slash">O</span>R
             </div>
-            """, unsafe_allow_html=True)
-    else:
-        st.markdown("""
-        <div class="logincor-banner">
-            <div class="logincor-brand">
-                <svg width="46" height="46" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
-                    <rect width="48" height="48" rx="10" fill="#FFFFFF"/>
-                    <path d="M11 13H18V30H35V36H11V13Z" fill="#0A2540"/>
-                    <path d="M23 13H37L32 23H23V13Z" fill="#D92D20"/>
-                </svg>
-                <div>
-                    <div class="logincor-title">LOGINCOR • Tablero de Cotizaciones</div>
-                    <div class="logincor-subtitle">Transporte de Cargas Generales & Logística Integral</div>
-                </div>
-            </div>
-            <div class="logincor-tag">Gestión Comercial</div>
+            <div class="logincor-sub-logo">Soluciones Logísticas</div>
         </div>
-        """, unsafe_allow_html=True)
+        <div class="logincor-hero-text">
+            COTIZACIONES <span>EN VIVO</span>
+        </div>
+        <div class="status-pill">
+            <span class="status-dot"></span>
+            IIII FLOTA ACTIVA · BUENOS AIRES – CÓRDOBA
+        </div>
+    </div>
+    """, unsafe_allow_html=True)
 
 with col_act:
     st.write("")
     st.write("")
-    if st.button("🔄 Actualizar", use_container_width=True):
+    if st.button("🔄 Actualizar", type="primary", use_container_width=True):
         st.rerun()
 
 # Formulario desplegable de carga rápida
@@ -430,8 +452,8 @@ else:
                 clase_extra = "card-hoy"
                 etiqueta_alerta = f"⚡ HOY ({row['Recordatorio']})"
 
-            monto_txt = f" | 💰 <b>{row['Monto']}</b>" if str(row['Monto']).strip() else ""
-            notas_txt = f"<br><span style='color:#486581;'>📝 <i>{row['Notas']}</i></span>" if str(row['Notas']).strip() else ""
+            monto_txt = f" | 💰 <b style='color:#F2542D;'>{row['Monto']}</b>" if str(row['Monto']).strip() else ""
+            notas_txt = f"<br><span style='color:#94A3B8;'>📝 <i>{row['Notas']}</i></span>" if str(row['Notas']).strip() else ""
 
             st.markdown(f"""
             <div class="card {clase_extra}">
