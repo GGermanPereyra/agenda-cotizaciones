@@ -3,7 +3,7 @@ import json
 import time
 import threading
 from http.server import HTTPServer, BaseHTTPRequestHandler
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import telebot
 import gspread
 from google.oauth2.service_account import Credentials
@@ -18,9 +18,13 @@ GCP_CREDS_JSON = json.loads(os.environ["GCP_CREDS_JSON"])
 
 NOMBRE_PLANILLA = "Agenda_Cotizaciones"
 NOMBRE_HOJA = "Cotizaciones"
+TZ_ARG = timezone(timedelta(hours=-3))
 
 bot = telebot.TeleBot(TELEGRAM_TOKEN)
 client_ai = genai.Client(api_key=GEMINI_API_KEY)
+
+def ahora_arg():
+    return datetime.now(TZ_ARG).replace(tzinfo=None)
 
 def conectar_hoja():
     scopes = [
@@ -33,7 +37,7 @@ def conectar_hoja():
     return sh.worksheet(NOMBRE_HOJA)
 
 def analizar_mensaje_cotizacion(texto_mensaje):
-    ahora_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+    ahora_str = ahora_arg().strftime("%Y-%m-%d %H:%M")
     prompt = f"""
     Sos un asistente comercial de transporte de cargas generales en Argentina.
     Extraé los datos de este pedido de cotización reenviado desde WhatsApp.
@@ -75,7 +79,7 @@ def recibir_pedido(message):
     try:
         datos = analizar_mensaje_cotizacion(texto)
         ws = conectar_hoja()
-        ahora = datetime.now()
+        ahora = ahora_arg()
         nuevo_id = ahora.strftime("%Y%m%d%H%M%S")
         fecha_ingreso = ahora.strftime("%Y-%m-%d %H:%M")
 
@@ -111,7 +115,7 @@ def revisar_recordatorios():
         try:
             ws = conectar_hoja()
             registros = ws.get_all_records()
-            ahora = datetime.now()
+            ahora = ahora_arg()
 
             for row in registros:
                 row_id = str(row.get("ID", ""))
