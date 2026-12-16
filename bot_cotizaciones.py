@@ -2,13 +2,12 @@ import os
 import json
 import threading
 from datetime import datetime, timedelta, timezone
-from flask import Flask
+from flask import Flask, request
 import telebot
 import gspread
 from google.oauth2.service_account import Credentials
 from google import genai
 
-# --- CONFIGURACIÓN DE ZONA HORARIA Y VARIABLES ---
 TZ_ARG = timezone(timedelta(hours=-3))
 
 def ahora_arg():
@@ -27,7 +26,6 @@ COLUMNAS_ESPERADAS = [
     "Estado", "Recordatorio", "Monto", "Notas"
 ]
 
-# Chats permitidos: tu chat privado y el grupo puente Central Cotizaciones Logincor
 CHATS_PERMITIDOS = {TU_CHAT_ID, GRUPO_ID}
 
 bot = telebot.TeleBot(TELEGRAM_TOKEN)
@@ -52,24 +50,41 @@ def conectar_hoja():
     return ws
 
 
+def respaldo_extraccion(texto_mensaje):
+    cliente = "Sin especificar"
+    telefono = ""
+    cuerpo = texto_mensaje.strip()
+
+    if cuerpo.startswith("Cliente:") and " - " in cuerpo:
+        encabezado, cuerpo = cuerpo.split(" - ", 1)
+        cliente = encabezado.replace("Cliente:", "").strip()
+
+    digitos = "".join(filter(str.isdigit, cliente))
+    if len(digitos) >= 8:
+        telefono = digitos
+
+    return {
+        "cliente": cliente or "Sin especificar",
+        "telefono": telefono,
+        "ruta_carga": cuerpo[:120],
+        "notas": cuerpo,
+    }
+
+
 def extraer_datos_cotizacion(texto_mensaje):
     ahora = ahora_arg()
     recordatorio_default = (ahora + timedelta(hours=2)).strftime("%Y-%m-%d %H:%M")
+    base = respaldo_extraccion(texto_mensaje)
 
     if not client_ia:
-        return {
-            "cliente": "Sin especificar",
-            "telefono": "",
-            "ruta_carga": texto_mensaje[:120],
-            "notas": texto_mensaje,
-            "recordatorio": recordatorio_default,
-        }
+        base["recordatorio"] = recordatorio_default
+        return base
 
     prompt = f"""
     Sos el asistente comercial de Logincor (transporte de cargas generales en Córdoba, Argentina).
-    Analizá el siguiente mensaje de solicitud de cotización y devolvé ÚNICAMENTE un JSON válido con estas claves exactas:
+    Analizá el siguiente mensaje de solicitud de cotización y devolvé ÚNICAMENTE un JSON válido (sin markdown) con estas claves exactas:
     - "cliente": nombre o empresa del cliente (si dice "Cliente: X - ...", extraé X).
-    - "telefono": número de teléfono si aparece en el texto o título (solo dígitos, o vacío "" si no hay).
+    - "telefono": número de teléfono si aparece en el título o mensaje (solo dígitos, o vacío "" si no hay).
     - "ruta_carga": resumen breve de Origen - Destino y carga (ej: "Córdoba -> Buenos Aires | 3 pallets").
     - "notas": detalles extra (bultos, peso, m3, urgencia o texto original resumido).
 
@@ -82,50 +97,20 @@ def extraer_datos_cotizacion(texto_mensaje):
         )
         limpio = resp.text.replace("```json", "").replace("```", "").strip()
         datos = json.loads(limpio)
+        tel_ia = "".join(filter(str.isdigit, str(datos.get("telefono", ""))))
         return {
-            "cliente": str(datos.get("cliente", "Sin especificar")).strip(),
-            "telefono": str(datos.get("telefono", "")).strip(),
-            "ruta_carga": str(datos.get("ruta_carga", texto_mensaje[:120])).strip(),
-            "notas": str(datos.get("notas", texto_mensaje)).strip(),
+            "cliente": str(datos.get("cliente") or base["cliente"]).strip(),
+            "telefono": tel_ia or base["telefono"],
+            "ruta_carga": str(datos.get("ruta_carga") or base["ruta_carga"]).strip(),
+            "notas": str(datos.get("notas") or base["notas"]).strip(),
             "recordatorio": recordatorio_default,
         }
     except Exception:
-        return {
-            "cliente": "Revisar manual",
-            "telefono": "",
-            "ruta_carga": texto_mensaje[:120],
-            "notas": texto_mensaje,
-            "recordatorio": recordatorio_default,
-        }
+        base["recordatorio"] = recordatorio_default
+        return base
 
 
-@app.route("/")
-def health_check():
-    return "Agenda Cotizaciones Logincor activa", 200
-
-
-@bot.message_handler(commands=["start", "help"])
-def bienvenida(message):
-    if str(message.chat.id) not in CHATS_PERMITIDOS:
-        return
-    bot.send_message(
-        TU_CHAT_ID,
-        "🚛 *Agenda Cotizaciones Logincor* conectada.\n"
-        "Escuchando pedidos directos y desde el grupo puente de WhatsApp Business.",
-        parse_mode="Markdown",
-    )
-
-
-@bot.message_handler(func=lambda message: True)
-def procesar_cotizacion(message):
-    chat_actual = str(message.chat.id)
-    if chat_actual not in CHATS_PERMITIDOS:
-        return
-
-    texto = message.text or ""
-    if not texto.strip():
-        return
-
+def guardar_y_notificar(texto):
     datos = extraer_datos_cotizacion(texto)
     ahora = ahora_arg()
     nuevo_id = ahora.strftime("%Y%m%d%H%M%S")
@@ -149,18 +134,55 @@ def procesar_cotizacion(message):
         resumen = (
             f"✅ *Cotización agendada en Logincor*\n"
             f"👤 *Cliente:* {datos['cliente']}\n"
+            f"📱 *Tel:* {datos['telefono'] or 'Sin especificar'}\n"
             f"🚚 *Ruta/Carga:* {datos['ruta_carga']}\n"
             f"📝 *Notas:* {datos['notas']}\n"
             f"⏰ *Recordatorio:* {datos['recordatorio']}"
         )
         bot.send_message(TU_CHAT_ID, resumen, parse_mode="Markdown")
-
+        return True
     except Exception as e:
         bot.send_message(
             TU_CHAT_ID,
             f"⚠️ Llegó el pedido de *{datos['cliente']}*, pero falló al guardar en Google Sheets:\n`{e}`",
             parse_mode="Markdown",
         )
+        return False
+
+
+@app.route("/")
+def health_check():
+    return "Agenda Cotizaciones Logincor activa", 200
+
+
+@app.route("/webhook", methods=["GET", "POST"])
+def recibir_macrodroid():
+    texto = request.args.get("text") or request.form.get("text") or ""
+    if not texto.strip():
+        return "Falta parametro text", 400
+    threading.Thread(target=guardar_y_notificar, args=(texto,), daemon=True).start()
+    return "OK", 200
+
+
+@bot.message_handler(commands=["start", "help"])
+def bienvenida(message):
+    if str(message.chat.id) not in CHATS_PERMITIDOS:
+        return
+    bot.send_message(
+        TU_CHAT_ID,
+        "🚛 *Agenda Cotizaciones Logincor* conectada.\n"
+        "Escuchando pedidos directos, grupo y puente de WhatsApp Business.",
+        parse_mode="Markdown",
+    )
+
+
+@bot.message_handler(func=lambda message: True)
+def procesar_cotizacion(message):
+    if str(message.chat.id) not in CHATS_PERMITIDOS:
+        return
+    texto = message.text or ""
+    if texto.strip():
+        guardar_y_notificar(texto)
 
 
 def iniciar_bot():
