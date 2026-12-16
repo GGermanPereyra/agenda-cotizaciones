@@ -1,87 +1,101 @@
 import os
 import json
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from flask import Flask
 import telebot
 import gspread
-from oauth2client.service_account import ServiceAccountCredentials
-import google.generativeai as genai
+from google.oauth2.service_account import Credentials
+from google import genai
 
-# --- CONFIGURACIÓN DE VARIABLES DE ENTORNO (EXACTAS A TU RENDER) ---
+# --- CONFIGURACIÓN DE ZONA HORARIA Y VARIABLES ---
+TZ_ARG = timezone(timedelta(hours=-3))
+
+def ahora_arg():
+    return datetime.now(TZ_ARG).replace(tzinfo=None)
+
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 TU_CHAT_ID = str(os.environ.get("TU_CHAT_ID", "1197921490"))
 GRUPO_ID = str(os.environ.get("GRUPO_ID", "-1005761005368"))
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
-SHEET_NAME = os.environ.get("SHEET_NAME", "Cotizaciones_Logincor")
 GCP_CREDS_JSON = os.environ.get("GCP_CREDS_JSON")
 
-# Chats autorizados: tu chat privado y el grupo puente Central Cotizaciones Logincor
+NOMBRE_PLANILLA = "Agenda_Cotizaciones"
+NOMBRE_HOJA = "Cotizaciones"
+COLUMNAS_ESPERADAS = [
+    "ID", "Fecha_Ingreso", "Cliente", "Telefono", "Ruta_Carga",
+    "Estado", "Recordatorio", "Monto", "Notas"
+]
+
+# Chats permitidos: tu chat privado y el grupo puente Central Cotizaciones Logincor
 CHATS_PERMITIDOS = {TU_CHAT_ID, GRUPO_ID}
 
 bot = telebot.TeleBot(TELEGRAM_TOKEN)
 app = Flask(__name__)
-
-if GEMINI_API_KEY:
-    genai.configure(api_key=GEMINI_API_KEY)
-    modelo_ia = genai.GenerativeModel("gemini-1.5-flash")
-else:
-    modelo_ia = None
+client_ia = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 
-def conectar_google_sheets():
-    scope = [
-        "https://spreadsheets.google.com/feeds",
+def conectar_hoja():
+    scopes = [
+        "https://www.googleapis.com/auth/spreadsheets",
         "https://www.googleapis.com/auth/drive",
     ]
     creds_dict = json.loads(GCP_CREDS_JSON)
-    creds = ServiceAccountCredentials.from_json_keyfile_dict(creds_dict, scope)
-    client = gspread.authorize(creds)
-    return client.open(SHEET_NAME).sheet1
+    creds = Credentials.from_service_account_info(creds_dict, scopes=scopes)
+    gc = gspread.authorize(creds)
+    sh = gc.open(NOMBRE_PLANILLA)
+    try:
+        ws = sh.worksheet(NOMBRE_HOJA)
+    except gspread.WorksheetNotFound:
+        ws = sh.add_worksheet(title=NOMBRE_HOJA, rows=1000, cols=10)
+        ws.append_row(COLUMNAS_ESPERADAS)
+    return ws
 
 
 def extraer_datos_cotizacion(texto_mensaje):
-    fecha_hoy = datetime.now().strftime("%d/%m/%Y %H:%M")
-    if not modelo_ia:
+    ahora = ahora_arg()
+    recordatorio_default = (ahora + timedelta(hours=2)).strftime("%Y-%m-%d %H:%M")
+
+    if not client_ia:
         return {
-            "fecha": fecha_hoy,
             "cliente": "Sin especificar",
-            "origen": "A confirmar",
-            "destino": "A confirmar",
-            "carga": texto_mensaje,
-            "estado": "Pendiente",
+            "telefono": "",
+            "ruta_carga": texto_mensaje[:120],
+            "notas": texto_mensaje,
+            "recordatorio": recordatorio_default,
         }
 
     prompt = f"""
     Sos el asistente comercial de Logincor (transporte de cargas generales en Córdoba, Argentina).
     Analizá el siguiente mensaje de solicitud de cotización y devolvé ÚNICAMENTE un JSON válido con estas claves exactas:
-    - "cliente": nombre o teléfono del cliente (si dice "Cliente: X - ...", extraé X).
-    - "origen": ciudad/provincia de origen (si no se menciona, poné "A confirmar").
-    - "destino": ciudad/provincia de destino (si no se menciona, poné "A confirmar").
-    - "carga": resumen de bultos, pallets, peso, medidas o tipo de mercadería.
+    - "cliente": nombre o empresa del cliente (si dice "Cliente: X - ...", extraé X).
+    - "telefono": número de teléfono si aparece en el texto o título (solo dígitos, o vacío "" si no hay).
+    - "ruta_carga": resumen breve de Origen - Destino y carga (ej: "Córdoba -> Buenos Aires | 3 pallets").
+    - "notas": detalles extra (bultos, peso, m3, urgencia o texto original resumido).
 
     Mensaje: "{texto_mensaje}"
     """
     try:
-        respuesta = modelo_ia.generate_content(prompt)
-        limpio = respuesta.text.replace("```json", "").replace("```", "").strip()
+        resp = client_ia.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt,
+        )
+        limpio = resp.text.replace("```json", "").replace("```", "").strip()
         datos = json.loads(limpio)
         return {
-            "fecha": fecha_hoy,
-            "cliente": datos.get("cliente", "Sin especificar"),
-            "origen": datos.get("origen", "A confirmar"),
-            "destino": datos.get("destino", "A confirmar"),
-            "carga": datos.get("carga", texto_mensaje),
-            "estado": "Pendiente",
+            "cliente": str(datos.get("cliente", "Sin especificar")).strip(),
+            "telefono": str(datos.get("telefono", "")).strip(),
+            "ruta_carga": str(datos.get("ruta_carga", texto_mensaje[:120])).strip(),
+            "notas": str(datos.get("notas", texto_mensaje)).strip(),
+            "recordatorio": recordatorio_default,
         }
     except Exception:
         return {
-            "fecha": fecha_hoy,
             "cliente": "Revisar manual",
-            "origen": "A confirmar",
-            "destino": "A confirmar",
-            "carga": texto_mensaje,
-            "estado": "Pendiente",
+            "telefono": "",
+            "ruta_carga": texto_mensaje[:120],
+            "notas": texto_mensaje,
+            "recordatorio": recordatorio_default,
         }
 
 
@@ -96,7 +110,7 @@ def bienvenida(message):
         return
     bot.send_message(
         TU_CHAT_ID,
-        "🚛 *Agenda Cotizaciones Logincor* lista.\n"
+        "🚛 *Agenda Cotizaciones Logincor* conectada.\n"
         "Escuchando pedidos directos y desde el grupo puente de WhatsApp Business.",
         parse_mode="Markdown",
     )
@@ -105,7 +119,6 @@ def bienvenida(message):
 @bot.message_handler(func=lambda message: True)
 def procesar_cotizacion(message):
     chat_actual = str(message.chat.id)
-
     if chat_actual not in CHATS_PERMITIDOS:
         return
 
@@ -114,25 +127,31 @@ def procesar_cotizacion(message):
         return
 
     datos = extraer_datos_cotizacion(texto)
+    ahora = ahora_arg()
+    nuevo_id = ahora.strftime("%Y%m%d%H%M%S")
+    fecha_str = ahora.strftime("%Y-%m-%d %H:%M")
 
     try:
-        hoja = conectar_google_sheets()
+        ws = conectar_hoja()
         fila = [
-            datos["fecha"],
+            nuevo_id,
+            fecha_str,
             datos["cliente"],
-            datos["origen"],
-            datos["destino"],
-            datos["carga"],
-            datos["estado"],
+            datos["telefono"],
+            datos["ruta_carga"],
+            "Por Cotizar",
+            datos["recordatorio"],
+            "",
+            datos["notas"],
         ]
-        hoja.append_row(fila)
+        ws.append_row(fila)
 
         resumen = (
-            f"✅ *Cotización agendada*\n"
+            f"✅ *Cotización agendada en Logincor*\n"
             f"👤 *Cliente:* {datos['cliente']}\n"
-            f"📍 *Ruta:* {datos['origen']} ➔ {datos['destino']}\n"
-            f"📦 *Carga:* {datos['carga']}\n"
-            f"🕒 *Fecha:* {datos['fecha']}"
+            f"🚚 *Ruta/Carga:* {datos['ruta_carga']}\n"
+            f"📝 *Notas:* {datos['notas']}\n"
+            f"⏰ *Recordatorio:* {datos['recordatorio']}"
         )
         bot.send_message(TU_CHAT_ID, resumen, parse_mode="Markdown")
 
