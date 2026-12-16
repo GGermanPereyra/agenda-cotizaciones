@@ -8,22 +8,20 @@ import gspread
 from oauth2client.service_account import ServiceAccountCredentials
 import google.generativeai as genai
 
-# --- CONFIGURACIÓN DE VARIABLES DE ENTORNO ---
+# --- CONFIGURACIÓN DE VARIABLES DE ENTORNO (EXACTAS A TU RENDER) ---
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 TU_CHAT_ID = str(os.environ.get("TU_CHAT_ID", "1197921490"))
 GRUPO_ID = str(os.environ.get("GRUPO_ID", "-1005761005368"))
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 SHEET_NAME = os.environ.get("SHEET_NAME", "Cotizaciones_Logincor")
-GOOGLE_CREDS_JSON = os.environ.get("GOOGLE_CREDENTIALS_JSON")
+GCP_CREDS_JSON = os.environ.get("GCP_CREDS_JSON")
 
-# Chats desde los cuales el bot acepta mensajes (tu privado y el grupo puente)
+# Chats autorizados: tu chat privado y el grupo puente Central Cotizaciones Logincor
 CHATS_PERMITIDOS = {TU_CHAT_ID, GRUPO_ID}
 
-# Inicializar Bot y Flask (para UptimeRobot en Render)
 bot = telebot.TeleBot(TELEGRAM_TOKEN)
 app = Flask(__name__)
 
-# Configurar Gemini
 if GEMINI_API_KEY:
     genai.configure(api_key=GEMINI_API_KEY)
     modelo_ia = genai.GenerativeModel("gemini-1.5-flash")
@@ -36,14 +34,13 @@ def conectar_google_sheets():
         "https://spreadsheets.google.com/feeds",
         "https://www.googleapis.com/auth/drive",
     ]
-    creds_dict = json.loads(GOOGLE_CREDS_JSON)
+    creds_dict = json.loads(GCP_CREDS_JSON)
     creds = ServiceAccountCredentials.from_json_keyfile_dict(creds_dict, scope)
     client = gspread.authorize(creds)
     return client.open(SHEET_NAME).sheet1
 
 
 def extraer_datos_cotizacion(texto_mensaje):
-    """Usa Gemini para estructurar el pedido de cotización de transporte."""
     fecha_hoy = datetime.now().strftime("%d/%m/%Y %H:%M")
     if not modelo_ia:
         return {
@@ -56,7 +53,7 @@ def extraer_datos_cotizacion(texto_mensaje):
         }
 
     prompt = f"""
-    Sos el asistente comercial de Logincor (empresa de transporte de cargas generales en Córdoba, Argentina).
+    Sos el asistente comercial de Logincor (transporte de cargas generales en Córdoba, Argentina).
     Analizá el siguiente mensaje de solicitud de cotización y devolvé ÚNICAMENTE un JSON válido con estas claves exactas:
     - "cliente": nombre o teléfono del cliente (si dice "Cliente: X - ...", extraé X).
     - "origen": ciudad/provincia de origen (si no se menciona, poné "A confirmar").
@@ -100,7 +97,7 @@ def bienvenida(message):
     bot.send_message(
         TU_CHAT_ID,
         "🚛 *Agenda Cotizaciones Logincor* lista.\n"
-        "Escuchando pedidos directos y desde el puente de WhatsApp Business.",
+        "Escuchando pedidos directos y desde el grupo puente de WhatsApp Business.",
         parse_mode="Markdown",
     )
 
@@ -109,7 +106,6 @@ def bienvenida(message):
 def procesar_cotizacion(message):
     chat_actual = str(message.chat.id)
 
-    # Ignorar chats no autorizados
     if chat_actual not in CHATS_PERMITIDOS:
         return
 
@@ -117,8 +113,6 @@ def procesar_cotizacion(message):
     if not texto.strip():
         return
 
-    # Si viene del grupo puente, nos aseguramos de procesar lo que envía Puente_Logincor_bot
-    # (o cualquier mensaje tuyo de prueba en el grupo)
     datos = extraer_datos_cotizacion(texto)
 
     try:
@@ -140,7 +134,6 @@ def procesar_cotizacion(message):
             f"📦 *Carga:* {datos['carga']}\n"
             f"🕒 *Fecha:* {datos['fecha']}"
         )
-        # Siempre envía la confirmación a tu chat privado para no ensucian el grupo puente
         bot.send_message(TU_CHAT_ID, resumen, parse_mode="Markdown")
 
     except Exception as e:
