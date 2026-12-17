@@ -1,24 +1,22 @@
 import os
-import re
 import json
-import threading
-from datetime import datetime, timedelta, timezone
-from flask import Flask, request
-import telebot
+import pandas as pd
+import streamlit as st
 import gspread
 from google.oauth2.service_account import Credentials
-from google import genai
+from datetime import datetime, timedelta, timezone
+
+# --- CONFIGURACIÓN DE PÁGINA ---
+st.set_page_config(
+    page_title="LOGINCOR — Agenda de Cotizaciones",
+    page_icon="🚛",
+    layout="wide",
+)
 
 TZ_ARG = timezone(timedelta(hours=-3))
 
 def ahora_arg():
     return datetime.now(TZ_ARG).replace(tzinfo=None)
-
-TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
-TU_CHAT_ID = str(os.environ.get("TU_CHAT_ID", "1197921490"))
-GRUPO_ID = str(os.environ.get("GRUPO_ID", "-1005761005368"))
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
-GCP_CREDS_JSON = os.environ.get("GCP_CREDS_JSON")
 
 NOMBRE_PLANILLA = "Agenda_Cotizaciones"
 NOMBRE_HOJA = "Cotizaciones"
@@ -26,284 +24,204 @@ COLUMNAS_ESPERADAS = [
     "ID", "Fecha_Ingreso", "Cliente", "Telefono", "Ruta_Carga",
     "Estado", "Recordatorio", "Monto", "Notas"
 ]
-
-CHATS_PERMITIDOS = {TU_CHAT_ID, GRUPO_ID}
-
-bot = telebot.TeleBot(TELEGRAM_TOKEN)
-app = Flask(__name__)
-client_ia = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
+ESTADOS = ["Por Cotizar", "Cotizado", "Seguimiento", "Cerrado"]
 
 
-def conectar_hoja():
+# --- CONEXIÓN A GOOGLE SHEETS ---
+@st.cache_resource
+def obtener_cliente_gspread():
     scopes = [
         "https://www.googleapis.com/auth/spreadsheets",
         "https://www.googleapis.com/auth/drive",
     ]
-    creds_dict = json.loads(GCP_CREDS_JSON)
+    if "gcp_service_account" in st.secrets:
+        creds_dict = dict(st.secrets["gcp_service_account"])
+    elif "GCP_CREDS_JSON" in st.secrets:
+        creds_dict = json.loads(st.secrets["GCP_CREDS_JSON"])
+    elif os.environ.get("GCP_CREDS_JSON"):
+        creds_dict = json.loads(os.environ["GCP_CREDS_JSON"])
+    else:
+        st.error("No se encontraron las credenciales de Google Sheets en st.secrets ni en variables de entorno.")
+        st.stop()
+
     creds = Credentials.from_service_account_info(creds_dict, scopes=scopes)
-    gc = gspread.authorize(creds)
+    return gspread.authorize(creds)
+
+
+def conectar_hoja():
+    gc = obtener_cliente_gspread()
     sh = gc.open(NOMBRE_PLANILLA)
     try:
-        ws = sh.worksheet(NOMBRE_HOJA)
+        return sh.worksheet(NOMBRE_HOJA)
     except gspread.WorksheetNotFound:
         ws = sh.add_worksheet(title=NOMBRE_HOJA, rows=1000, cols=10)
         ws.append_row(COLUMNAS_ESPERADAS)
-    return ws
+        return ws
 
 
-def procesar_reporte_logincor(texto):
-    """Detecta un REPORTE GERMÁN y carga cada ítem como fila separada en Google Sheets."""
-    lineas = texto.splitlines()
-    estado_actual = "Por Cotizar"
-    ahora = ahora_arg()
-    fecha_str = ahora.strftime("%Y-%m-%d %H:%M")
-    rec_default = (ahora + timedelta(hours=2)).strftime("%Y-%m-%d %H:%M")
-    filas_nuevas = []
-    contador = 0
-
-    for linea in lineas:
-        l = linea.strip()
-        if "PEDIDOS SIN COTIZAR" in l.upper():
-            estado_actual = "Por Cotizar"
-            continue
-        if "PARA REFLOTAR" in l.upper():
-            estado_actual = "Seguimiento"
-            continue
-        if "SEGUIMIENTOS AGENDADOS" in l.upper() or "EN CURSO" in l.upper():
-            estado_actual = None
-            continue
-
-        if not estado_actual or not l.startswith("•"):
-            continue
-
-        contenido = l.lstrip("•").strip()
-        m_tel = re.search(r"(\+?\d{10,15})", contenido)
-        telefono = m_tel.group(1) if m_tel else ""
-
-        partes_raya = [p.strip() for p in contenido.split("—")]
-        izquierda = partes_raya[0] if len(partes_raya) > 0 else contenido
-        ruta = partes_raya[1] if len(partes_raya) > 1 else "Sin ruta"
-        antiguedad = partes_raya[2] if len(partes_raya) > 2 else ""
-
-        partes_pipe = [p.strip() for p in izquierda.split("|")]
-        cliente_partes = []
-        monto = ""
-        for p in partes_pipe:
-            if telefono and telefono in p:
-                continue
-            if p.startswith("$"):
-                monto = p
-            elif p:
-                cliente_partes.append(p)
-        cliente = " | ".join(cliente_partes).strip() or "Sin especificar"
-
-        contador += 1
-        nuevo_id = f"{ahora.strftime('%Y%m%d%H%M%S')}{contador:02d}"
-        nota = f"Importado de reporte ({antiguedad})" if antiguedad else "Importado de reporte"
-
-        filas_nuevas.append([
-            nuevo_id,
-            fecha_str,
-            cliente,
-            telefono,
-            ruta,
-            estado_actual,
-            rec_default,
-            monto,
-            nota,
-        ])
-
-    if not filas_nuevas:
-        bot.send_message(TU_CHAT_ID, "⚠️ No encontré pedidos con formato `•` para importar.", parse_mode="Markdown")
-        return False
-
-    try:
-        ws = conectar_hoja()
-        existentes = ws.get_all_records()
-        tels_abiertos = {
-            "".join(filter(str.isdigit, str(r.get("Telefono", ""))))
-            for r in existentes
-            if r.get("Estado") in ["Por Cotizar", "Cotizado", "Seguimiento"]
-        }
-
-        a_insertar = []
-        omitidos = 0
-        for f in filas_nuevas:
-            tel_limpio = "".join(filter(str.isdigit, f[3]))
-            if tel_limpio and tel_limpio in tels_abiertos:
-                omitidos += 1
-            else:
-                a_insertar.append(f)
-                if tel_limpio:
-                    tels_abiertos.add(tel_limpio)
-
-        if a_insertar:
-            ws.append_rows(a_insertar)
-
-        bot.send_message(
-            TU_CHAT_ID,
-            f"📋 *Reporte procesado*\n"
-            f"✅ Cargados nuevos: *{len(a_insertar)}*\n"
-            f"⏭️ Omitidos (ya estaban cargados): *{omitidos}*\n\n"
-            f"Tocá *Actualizar* en tu tablero de Streamlit para ver la cuadrícula.",
-            parse_mode="Markdown",
-        )
-        return True
-    except Exception as e:
-        bot.send_message(TU_CHAT_ID, f"⚠️ Error al guardar el reporte en Sheets:\n`{e}`", parse_mode="Markdown")
-        return False
+@st.cache_data(ttl=15)
+def cargar_datos():
+    ws = conectar_hoja()
+    registros = ws.get_all_records()
+    if not registros:
+        return pd.DataFrame(columns=COLUMNAS_ESPERADAS)
+    df = pd.DataFrame(registros)
+    for col in COLUMNAS_ESPERADAS:
+        if col not in df.columns:
+            df[col] = ""
+    return df[COLUMNAS_ESPERADAS]
 
 
-def respaldo_extraccion(texto_mensaje):
-    cliente = "Sin especificar"
-    telefono = ""
-    cuerpo = texto_mensaje.strip()
-
-    if cuerpo.startswith("Cliente:") and " - " in cuerpo:
-        encabezado, cuerpo = cuerpo.split(" - ", 1)
-        cliente = encabezado.replace("Cliente:", "").strip()
-
-    digitos = "".join(filter(str.isdigit, cliente))
-    if len(digitos) >= 8:
-        telefono = digitos
-
-    return {
-        "cliente": cliente or "Sin especificar",
-        "telefono": telefono,
-        "ruta_carga": cuerpo[:120],
-        "notas": cuerpo,
-    }
+def actualizar_estado_en_hoja(id_registro, nuevo_estado):
+    ws = conectar_hoja()
+    celda = ws.find(str(id_registro))
+    if celda:
+        col_estado = COLUMNAS_ESPERADAS.index("Estado") + 1
+        ws.update_cell(celda.row, col_estado, nuevo_estado)
+        st.cache_data.clear()
 
 
-def extraer_datos_cotizacion(texto_mensaje):
-    ahora = ahora_arg()
-    recordatorio_default = (ahora + timedelta(hours=2)).strftime("%Y-%m-%d %H:%M")
-    base = respaldo_extraccion(texto_mensaje)
+def link_whatsapp(telefono):
+    tel_limpio = "".join(filter(str.isdigit, str(telefono)))
+    if not tel_limpio:
+        return None
+    if not tel_limpio.startswith("54"):
+        tel_limpio = "549" + tel_limpio
+    return f"https://wa.me/{tel_limpio}"
 
-    if not client_ia:
-        base["recordatorio"] = recordatorio_default
-        return base
 
-    prompt = f"""
-    Sos el asistente comercial de Logincor (transporte de cargas generales en Córdoba, Argentina).
-    Analizá el siguiente mensaje de solicitud de cotización y devolvé ÚNICAMENTE un JSON válido (sin markdown) con estas claves exactas:
-    - "cliente": nombre o empresa del cliente (si dice "Cliente: X - ...", extraé X).
-    - "telefono": número de teléfono si aparece en el título o mensaje (solo dígitos, o vacío "" si no hay).
-    - "ruta_carga": resumen breve de Origen - Destino y carga (ej: "Córdoba -> Buenos Aires | 3 pallets").
-    - "notas": detalles extra (bultos, peso, m3, urgencia o texto original resumido).
-
-    Mensaje: "{texto_mensaje}"
+# --- ESTILOS ---
+st.markdown(
     """
-    try:
-        resp = client_ia.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=prompt,
-        )
-        limpio = resp.text.replace("```json", "").replace("```", "").strip()
-        datos = json.loads(limpio)
-        tel_ia = "".join(filter(str.isdigit, str(datos.get("telefono", ""))))
-        return {
-            "cliente": str(datos.get("cliente") or base["cliente"]).strip(),
-            "telefono": tel_ia or base["telefono"],
-            "ruta_carga": str(datos.get("ruta_carga") or base["ruta_carga"]).strip(),
-            "notas": str(datos.get("notas") or base["notas"]).strip(),
-            "recordatorio": recordatorio_default,
-        }
-    except Exception:
-        base["recordatorio"] = recordatorio_default
-        return base
+    <style>
+    .tarjeta {
+        background-color: #131722;
+        border: 1px solid #2a2e39;
+        border-left: 4px solid #f59e0b;
+        border-radius: 10px;
+        padding: 14px 16px;
+        margin-bottom: 10px;
+    }
+    .badge {
+        display: inline-block;
+        padding: 2px 10px;
+        border-radius: 12px;
+        font-size: 12px;
+        font-weight: 600;
+        background-color: #3f1d1d;
+        color: #f87171;
+        margin-right: 8px;
+    }
+    .badge-ok {
+        background-color: #143326;
+        color: #4ade80;
+    }
+    .badge-seg {
+        background-color: #1e293b;
+        color: #60a5fa;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
+# --- ENCABEZADO ---
+col_t, col_b = st.columns([5, 1])
+with col_t:
+    st.title("🚛 LOGINCOR — Agenda de Cotizaciones")
+with col_b:
+    st.write("")
+    if st.button("🔄 Actualizar", use_container_width=True):
+        st.cache_data.clear()
+        st.rerun()
 
-def guardar_y_notificar(texto):
-    texto_up = texto.upper()
-    if (
-        "PEDIDOS SIN COTIZAR" in texto_up
-        or "REPORTE GERMAN" in texto_up
-        or "REPORTE GERMÁN" in texto_up
-        or texto.count("•") >= 3
-    ):
-        return procesar_reporte_logincor(texto)
+# --- CARGA ---
+df = cargar_datos()
 
-    datos = extraer_datos_cotizacion(texto)
-    ahora = ahora_arg()
-    nuevo_id = ahora.strftime("%Y%m%d%H%M%S")
-    fecha_str = ahora.strftime("%Y-%m-%d %H:%M")
+# --- MÉTRICAS ---
+c1, c2, c3, c4 = st.columns(4)
+c1.metric("Por Cotizar", int((df["Estado"] == "Por Cotizar").sum()))
+c2.metric("Cotizado", int((df["Estado"] == "Cotizado").sum()))
+c3.metric("Seguimiento", int((df["Estado"] == "Seguimiento").sum()))
+c4.metric("Cerrado", int((df["Estado"] == "Cerrado").sum()))
 
-    try:
-        ws = conectar_hoja()
-        fila = [
-            nuevo_id,
-            fecha_str,
-            datos["cliente"],
-            datos["telefono"],
-            datos["ruta_carga"],
-            "Por Cotizar",
-            datos["recordatorio"],
-            "",
-            datos["notas"],
-        ]
-        ws.append_row(fila)
+st.divider()
 
-        resumen = (
-            f"✅ *Cotización agendada en Logincor*\n"
-            f"👤 *Cliente:* {datos['cliente']}\n"
-            f"📱 *Tel:* {datos['telefono'] or 'Sin especificar'}\n"
-            f"🚚 *Ruta/Carga:* {datos['ruta_carga']}\n"
-            f"📝 *Notas:* {datos['notas']}\n"
-            f"⏰ *Recordatorio:* {datos['recordatorio']}"
-        )
-        bot.send_message(TU_CHAT_ID, resumen, parse_mode="Markdown")
-        return True
-    except Exception as e:
-        bot.send_message(
-            TU_CHAT_ID,
-            f"⚠️ Llegó el pedido de *{datos['cliente']}*, pero falló al guardar en Google Sheets:\n`{e}`",
-            parse_mode="Markdown",
-        )
-        return False
-
-
-@app.route("/")
-def health_check():
-    return "Agenda Cotizaciones Logincor activa", 200
-
-
-@app.route("/webhook", methods=["GET", "POST"])
-def recibir_macrodroid():
-    texto = request.args.get("text") or request.form.get("text") or ""
-    if not texto.strip():
-        return "Falta parametro text", 400
-    threading.Thread(target=guardar_y_notificar, args=(texto,), daemon=True).start()
-    return "OK", 200
-
-
-@bot.message_handler(commands=["start", "help"])
-def bienvenida(message):
-    if str(message.chat.id) not in CHATS_PERMITIDOS:
-        return
-    bot.send_message(
-        TU_CHAT_ID,
-        "🚛 *Agenda Cotizaciones Logincor* conectada.\n"
-        "Podés reenviarme un pedido individual o el *REPORTE GERMÁN* completo para cargarlo en lote.",
-        parse_mode="Markdown",
+# --- FILTROS ---
+fc1, fc2 = st.columns([2, 3])
+with fc1:
+    filtro_estado = st.multiselect(
+        "Filtrar por estado",
+        options=ESTADOS,
+        default=["Por Cotizar", "Cotizado", "Seguimiento"],
     )
+with fc2:
+    busqueda = st.text_input("Buscar cliente, teléfono o ruta", "")
 
+df_vista = df.copy()
+if filtro_estado:
+    df_vista = df_vista[df_vista["Estado"].isin(filtro_estado)]
+if busqueda.strip():
+    q = busqueda.strip().lower()
+    df_vista = df_vista[
+        df_vista["Cliente"].astype(str).str.lower().str.contains(q, na=False)
+        | df_vista["Telefono"].astype(str).str.lower().str.contains(q, na=False)
+        | df_vista["Ruta_Carga"].astype(str).str.lower().str.contains(q, na=False)
+        | df_vista["Notas"].astype(str).str.lower().str.contains(q, na=False)
+    ]
 
-@bot.message_handler(func=lambda message: True)
-def procesar_cotizacion(message):
-    if str(message.chat.id) not in CHATS_PERMITIDOS:
-        return
-    texto = message.text or ""
-    if texto.strip():
-        guardar_y_notificar(texto)
+if df_vista.empty:
+    st.info("No hay cotizaciones para mostrar con los filtros actuales.")
+else:
+    cols_grid = st.columns(3)
+    for idx, (_, row) in enumerate(df_vista.iterrows()):
+        with cols_grid[idx % 3]:
+            estado = str(row["Estado"])
+            clase_badge = "badge"
+            if estado == "Cotizado":
+                clase_badge = "badge badge-ok"
+            elif estado == "Seguimiento":
+                clase_badge = "badge badge-seg"
 
+            monto_html = f" | <strong>{row['Monto']}</strong>" if str(row["Monto"]).strip() else ""
+            rec_str = str(row["Recordatorio"]).strip()
+            notas_str = str(row["Notas"]).strip()
 
-def iniciar_bot():
-    bot.infinity_polling(timeout=60, long_polling_timeout=60)
+            st.markdown(
+                f"""
+                <div class="tarjeta">
+                    <h4 style="margin:0 0 6px 0; color:#ffffff;">{row['Cliente']}</h4>
+                    <div style="margin-bottom:8px;">
+                        <span class="{clase_badge}">{estado}</span>
+                        <span style="font-size:12px; color:#cbd5e1;">⚡ {rec_str}{monto_html}</span>
+                    </div>
+                    <div style="font-size:14px; color:#f1f5f9; margin-bottom:4px;">
+                        🚚 <strong>{row['Ruta_Carga']}</strong>
+                    </div>
+                    <div style="font-size:13px; color:#94a3b8; font-style:italic;">
+                        📝 {notas_str}
+                    </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
 
-
-if __name__ == "__main__":
-    hilo_bot = threading.Thread(target=iniciar_bot, daemon=True)
-    hilo_bot.start()
-    puerto = int(os.environ.get("PORT", 10000))
-    app.run(host="0.0.0.0", port=puerto)
+            ac1, ac2 = st.columns([3, 2])
+            with ac1:
+                idx_est = ESTADOS.index(estado) if estado in ESTADOS else 0
+                nuevo_est = st.selectbox(
+                    "Estado",
+                    ESTADOS,
+                    index=idx_est,
+                    key=f"est_{row['ID']}_{idx}",
+                    label_visibility="collapsed",
+                )
+                if nuevo_est != estado:
+                    actualizar_estado_en_hoja(row["ID"], nuevo_est)
+                    st.rerun()
+            with ac2:
+                url_wa = link_whatsapp(row["Telefono"])
+                if url_wa:
+                    st.link_button("📲 WhatsApp", url_wa, use_container_width=True)
+                else:
+                    st.caption("Sin teléfono")
