@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import threading
 from datetime import datetime, timedelta, timezone
@@ -48,6 +49,113 @@ def conectar_hoja():
         ws = sh.add_worksheet(title=NOMBRE_HOJA, rows=1000, cols=10)
         ws.append_row(COLUMNAS_ESPERADAS)
     return ws
+
+
+def procesar_reporte_logincor(texto):
+    """Detecta un REPORTE GERMÁN y carga cada ítem como fila separada en Google Sheets."""
+    lineas = texto.splitlines()
+    estado_actual = "Por Cotizar"
+    ahora = ahora_arg()
+    fecha_str = ahora.strftime("%Y-%m-%d %H:%M")
+    rec_default = (ahora + timedelta(hours=2)).strftime("%Y-%m-%d %H:%M")
+    filas_nuevas = []
+    contador = 0
+
+    for linea in lineas:
+        l = linea.strip()
+        if "PEDIDOS SIN COTIZAR" in l.upper():
+            estado_actual = "Por Cotizar"
+            continue
+        if "PARA REFLOTAR" in l.upper():
+            estado_actual = "Seguimiento"
+            continue
+        if "SEGUIMIENTOS AGENDADOS" in l.upper() or "EN CURSO" in l.upper():
+            estado_actual = None
+            continue
+
+        if not estado_actual or not l.startswith("•"):
+            continue
+
+        contenido = l.lstrip("•").strip()
+        # Buscar teléfono (+549...)
+        m_tel = re.search(r"(\+?\d{10,15})", contenido)
+        telefono = m_tel.group(1) if m_tel else ""
+
+        # Separar partes por "—" (raya larga)
+        partes_raya = [p.strip() for p in contenido.split("—")]
+        izquierda = partes_raya[0] if len(partes_raya) > 0 else contenido
+        ruta = partes_raya[1] if len(partes_raya) > 1 else "Sin ruta"
+        antiguedad = partes_raya[2] if len(partes_raya) > 2 else ""
+
+        # Separar cliente y monto opcional por "|"
+        partes_pipe = [p.strip() for p in izquierda.split("|")]
+        cliente_partes = []
+        monto = ""
+        for p in partes_pipe:
+            if telefono and telefono in p:
+                continue
+            if p.startswith("$"):
+                monto = p
+            elif p:
+                cliente_partes.append(p)
+        cliente = " | ".join(cliente_partes).strip() or "Sin especificar"
+
+        contador += 1
+        nuevo_id = f"{ahora.strftime('%Y%m%d%H%M%S')}{contador:02d}"
+        nota = f"Importado de reporte ({antiguedad})" if antiguedad else "Importado de reporte"
+
+        filas_nuevas.append([
+            nuevo_id,
+            fecha_str,
+            cliente,
+            telefono,
+            ruta,
+            estado_actual,
+            rec_default,
+            monto,
+            nota,
+        ])
+
+    if not filas_nuevas:
+        bot.send_message(TU_CHAT_ID, "⚠️ No encontré pedidos con formato `•` para importar.", parse_mode="Markdown")
+        return False
+
+    try:
+        ws = conectar_hoja()
+        # Evitar duplicar teléfonos ya cargados en estado abierto
+        existentes = ws.get_all_records()
+        tels_abiertos = {
+            "".join(filter(str.isdigit, str(r.get("Telefono", ""))))
+            for r in existentes
+            if r.get("Estado") in ["Por Cotizar", "Cotizado", "Seguimiento"]
+        }
+
+        a_insertar = []
+        omitidos = 0
+        for f in filas_nuevas:
+            tel_limpio = "".join(filter(str.isdigit, f[3]))
+            if tel_limpio and tel_limpio in tels_abiertos:
+                omitidos += 1
+            else:
+                a_insertar.append(f)
+                if tel_limpio:
+                    tels_abiertos.add(tel_limpio)
+
+        if a_insertar:
+            ws.append_rows(a_insertar)
+
+        bot.send_message(
+            TU_CHAT_ID,
+            f"📋 *Reporte procesado*\n"
+            f"✅ Cargados nuevos: *{len(a_insertar)}*\n"
+            f"⏭️ Omitidos (ya estaban cargados): *{omitidos}*\n\n"
+            f"Tocá *Actualizar* en tu tablero de Streamlit para ver la cuadrícula.",
+            parse_mode="Markdown",
+        )
+        return True
+    except Exception as e:
+        bot.send_message(TU_CHAT_ID, f"⚠️ Error al guardar el reporte en Sheets:\n`{e}`", parse_mode="Markdown")
+        return False
 
 
 def respaldo_extraccion(texto_mensaje):
@@ -111,6 +219,10 @@ def extraer_datos_cotizacion(texto_mensaje):
 
 
 def guardar_y_notificar(texto):
+    # Si es un reporte masivo, lo procesa por lotes en lugar de un solo pedido
+    if "REPORTE GERMÁN" in texto.upper() or "PEDIDOS SIN COTIZAR:" in texto.upper():
+        return procesar_reporte_logincor(texto)
+
     datos = extraer_datos_cotizacion(texto)
     ahora = ahora_arg()
     nuevo_id = ahora.strftime("%Y%m%d%H%M%S")
@@ -171,7 +283,7 @@ def bienvenida(message):
     bot.send_message(
         TU_CHAT_ID,
         "🚛 *Agenda Cotizaciones Logincor* conectada.\n"
-        "Escuchando pedidos directos, grupo y puente de WhatsApp Business.",
+        "Podés reenviarme un pedido individual o el *REPORTE GERMÁN* completo para cargarlo en lote.",
         parse_mode="Markdown",
     )
 
