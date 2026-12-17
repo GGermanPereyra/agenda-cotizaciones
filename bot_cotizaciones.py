@@ -77,17 +77,14 @@ def procesar_reporte_logincor(texto):
             continue
 
         contenido = l.lstrip("•").strip()
-        # Buscar teléfono (+549...)
         m_tel = re.search(r"(\+?\d{10,15})", contenido)
         telefono = m_tel.group(1) if m_tel else ""
 
-        # Separar partes por "—" (raya larga)
         partes_raya = [p.strip() for p in contenido.split("—")]
         izquierda = partes_raya[0] if len(partes_raya) > 0 else contenido
         ruta = partes_raya[1] if len(partes_raya) > 1 else "Sin ruta"
         antiguedad = partes_raya[2] if len(partes_raya) > 2 else ""
 
-        # Separar cliente y monto opcional por "|"
         partes_pipe = [p.strip() for p in izquierda.split("|")]
         cliente_partes = []
         monto = ""
@@ -122,7 +119,6 @@ def procesar_reporte_logincor(texto):
 
     try:
         ws = conectar_hoja()
-        # Evitar duplicar teléfonos ya cargados en estado abierto
         existentes = ws.get_all_records()
         tels_abiertos = {
             "".join(filter(str.isdigit, str(r.get("Telefono", ""))))
@@ -219,8 +215,13 @@ def extraer_datos_cotizacion(texto_mensaje):
 
 
 def guardar_y_notificar(texto):
-    # Si es un reporte masivo, lo procesa por lotes en lugar de un solo pedido
-    if "REPORTE GERMÁN" in texto.upper() or "PEDIDOS SIN COTIZAR:" in texto.upper():
+    texto_up = texto.upper()
+    if (
+        "PEDIDOS SIN COTIZAR" in texto_up
+        or "REPORTE GERMAN" in texto_up
+        or "REPORTE GERMÁN" in texto_up
+        or texto.count("•") >= 3
+    ):
         return procesar_reporte_logincor(texto)
 
     datos = extraer_datos_cotizacion(texto)
